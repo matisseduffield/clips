@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/banner.webp" alt="Clips: everything you've copied, one key away"></p>
 
-<p align="center"><b><a href="https://github.com/matisseduffield/clips/releases/latest/download/Clips.exe">Download for Windows</a></b><br>
+<p align="center"><a href="https://github.com/matisseduffield/clips/releases/latest/download/Clips.exe"><img src="docs/download.webp" width="260" alt="Download for Windows"></a><br>
 <sub>One small program. No installer, no account, nothing online.</sub></p>
 
 - **Windows + V** opens it. Type to search, press Enter to paste.
@@ -8,7 +8,7 @@
 - **Pin** what you use a lot. The rest goes after 30 days, or whenever you choose.
 - **Private.** The history is encrypted, and anything a password manager marks as private is never kept.
 
-<p align="center"><img src="docs/settings.png" width="760" alt="Clips' settings"></p>
+<p align="center"><img src="docs/search.webp" width="33.33%" align="top" alt="Search: Just start typing"><img src="docs/links.webp" width="33.33%" align="top" alt="Links: The site stands out"><img src="docs/images.webp" width="33.33%" align="top" alt="Images: As pictures"><img src="docs/history.webp" width="100%" align="top" alt="You choose what stays: And for how long"></p>
 
 Windows may warn the first time, because the program isn't signed: choose **More info**, then **Run anyway**.
 
@@ -19,3 +19,14 @@ With Rust 1.95 or newer: `cargo build --release`. More in the [notes](docs/notes
 ## Licence
 
 [MIT](LICENSE). Other people's code is listed in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+
+<br>
+
+<p align="center"><sub>More small apps for the taskbar</sub><br>
+<a href="https://github.com/matisseduffield/stash"><img src="https://raw.githubusercontent.com/matisseduffield/stash/main/assets/icon.png" width="48" title="Stash" alt="Stash: passwords and codes"></a>
+<a href="https://github.com/matisseduffield/charge"><img src="https://raw.githubusercontent.com/matisseduffield/charge/main/assets/icon.png" width="48" title="Charge" alt="Charge: battery levels"></a>
+<a href="https://github.com/matisseduffield/mixer"><img src="https://raw.githubusercontent.com/matisseduffield/mixer/main/assets/icon.png" width="48" title="Mixer" alt="Mixer: volume for each app"></a>
+<a href="https://github.com/matisseduffield/swap"><img src="https://raw.githubusercontent.com/matisseduffield/swap/main/assets/icon.png" width="48" title="Swap" alt="Swap: Steam accounts"></a>
+<a href="https://github.com/matisseduffield/scenes"><img src="https://raw.githubusercontent.com/matisseduffield/scenes/main/assets/icon.png" width="48" title="Scenes" alt="Scenes: sound, screens and apps"></a>
+<a href="https://github.com/matisseduffield/tidy"><img src="https://raw.githubusercontent.com/matisseduffield/tidy/main/assets/icon.png" width="48" title="Tidy" alt="Tidy: drives and startup"></a>
+<a href="https://github.com/matisseduffield/snap"><img src="https://raw.githubusercontent.com/matisseduffield/snap/main/assets/icon.png" width="48" title="Snap" alt="Snap: screenshots"></a></p>
