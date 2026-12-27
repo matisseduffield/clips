@@ -1,0 +1,328 @@
+//! Which copies are kept, on a made-up clipboard.
+mod common;
+
+use clips::{
+    board::{Format, Fronts, LATELY, MOST_TEXT, Memory, Raw, Rules, Skip, Taken, Who, take},
+    clip::{Body, Source, ago, is_colour, is_link},
+    shapes,
+};
+use common::app;
+
+const ME: &str = "clips.exe";
+
+fn board(all: &[(Format, &[u8])], owner: Who) -> Memory {
+    let board = Memory::default();
+    {
+        let mut inside = board.0.lock().unwrap();
+        inside.all = all.iter().map(|(format, bytes)| (*format, bytes.to_vec())).collect();
+        inside.owner = owner;
+    }
+    board
+}
+
+fn text(words: &str) -> Vec<u8> {
+    shapes::text_bytes(words).to_vec()
+}
+
+fn notes() -> Who {
+    Who::App(app("Notes"))
+}
+
+/// Also makes sure that nothing of a skipped copy was read, apart from the mark that says whether it may be.
+fn left_alone(all: &[(Format, &[u8])], owner: Who, lately: &[Who], why: Skip) {
+    let mut board = board(all, owner);
+    assert_eq!(take(&mut board, &Rules::default(), lately, ME), Err(why));
+    let read = board.0.lock().unwrap().read.clone();
+    assert!(read.iter().all(|format| *format == Format::MayKeep), "{read:?} was read");
+}
+
+#[test]
+fn an_ordinary_copy_is_taken_with_its_program() {
+    let mut board = board(&[(Format::Text, &text("Hello"))], notes());
+    let taken = take(&mut board, &Rules::default(), &[Who::App(app("Browser"))], ME).unwrap();
+    assert_eq!(taken, Taken { raw: Raw::Text("Hello".into()), source: app("Notes") });
+}
+
+#[test]
+fn without_an_owner_it_is_from_whoever_is_in_front() {
+    let mut board = board(&[(Format::Text, &text("Hello"))], Who::Nobody);
+    assert_eq!(take(&mut board, &Rules::default(), &[app("Old"), app("Browser")].map(Who::App), ME).unwrap().source, app("Browser"));
+}
+
+#[test]
+fn every_mark_that_says_private_is_kept_to() {
+    let words = text("made-up secret");
+    for mark in [Format::NoMonitor, Format::NoViewer] {
+        for value in [&[0u8, 0, 0, 0][..], &[1, 0, 0, 0], &[]] {
+            left_alone(&[(mark, value), (Format::Text, &words)], notes(), &[notes()], Skip::Private);
+            left_alone(&[(Format::Text, &words), (mark, value)], notes(), &[notes()], Skip::Private);
+        }
+    }
+    left_alone(&[(Format::MayKeep, &[0; 4]), (Format::Text, &words)], notes(), &[notes()], Skip::Private);
+    // One that says it may be kept.
+    let mut board = board(&[(Format::MayKeep, &[1, 0, 0, 0]), (Format::Text, &words)], notes());
+    assert!(take(&mut board, &Rules::default(), &[notes()], ME).is_ok());
+}
+
+#[test]
+fn what_cannot_be_found_out_counts_as_private() {
+    let words = text("made-up secret");
+    // The mark is there, but what it says can't be read.
+    left_alone(&[(Format::MayKeep, &[0, 0]), (Format::Text, &words)], notes(), &[notes()], Skip::Unsure);
+    left_alone(&[(Format::MayKeep, &[]), (Format::Text, &words)], notes(), &[notes()], Skip::Unsure);
+    left_alone(&[(Format::MayKeep, &[1; 80]), (Format::Text, &words)], notes(), &[notes()], Skip::Unsure);
+    left_alone(&[(Format::Text, &words)], Who::Unknown, &[notes()], Skip::Unsure);
+    left_alone(&[(Format::Text, &words)], notes(), &[Who::Unknown], Skip::Unsure);
+    left_alone(&[(Format::Text, &words)], notes(), &[Who::Unknown, notes()], Skip::Unsure);
+    left_alone(&[(Format::Text, &words)], notes(), &[Who::Nobody], Skip::Unsure);
+    left_alone(&[(Format::Text, &words)], notes(), &[], Skip::Unsure);
+    let mut board = board(&[(Format::Text, &words)], notes());
+    board.0.lock().unwrap().broken = true;
+    assert_eq!(take(&mut board, &Rules::default(), &[notes()], ME), Err(Skip::Unsure));
+    assert!(board.0.lock().unwrap().read.is_empty());
+}
+
+#[test]
+fn nothing_from_stash_or_swap_is_ever_taken() {
+    let words = text("made-up name");
+    let renamed = Source { name: "Stash".into(), path: "C:\\Made up\\something else.exe".into() };
+    let loud = Source { name: String::new(), path: "C:\\Made up\\STASH.EXE".into() };
+    for keeper in [app("Stash"), app("Swap"), renamed, loud].map(Who::App) {
+        left_alone(&[(Format::Text, &words)], keeper.clone(), &[notes()], Skip::Ignored);
+        // Stash copies names without a mark and without saying whose they are.
+        left_alone(&[(Format::Text, &words)], Who::Nobody, &[keeper.clone()], Skip::Ignored);
+        // And its popup may be gone by the time anyone looks.
+        left_alone(&[(Format::Text, &words)], Who::Nobody, &[keeper, notes()], Skip::Ignored);
+    }
+}
+
+#[test]
+fn someone_in_front_counts_for_a_while_after() {
+    let mut fronts = Fronts::default();
+    fronts.came(Who::App(app("Stash")), 1_000);
+    // However long it was there, it counts until a while after someone else came.
+    fronts.came(notes(), 900_000);
+    assert_eq!(fronts.lately(900_000 + LATELY, 0).len(), 2);
+    assert_eq!(fronts.lately(900_001 + LATELY, 0), [notes()]);
+    assert_eq!(fronts.lately(90_000_000, 0), [notes()], "whoever is there now always counts");
+}
+
+#[test]
+fn ignored_programs_and_a_pause_are_kept_to() {
+    let words = text("Hello");
+    let rules = Rules { ignore: ["notes.exe".to_owned()].into(), ..Default::default() };
+    let mut there = board(&[(Format::Text, &words)], notes());
+    assert_eq!(take(&mut there, &rules, &[Who::App(app("Browser"))], ME), Err(Skip::Ignored));
+    assert_eq!(take(&mut there, &Rules { paused: true, ..Default::default() }, &[notes()], ME), Err(Skip::Ignored));
+    assert!(there.0.lock().unwrap().read.is_empty());
+}
+
+#[test]
+fn its_own_copies_do_not_come_back() {
+    let words = text("Hello");
+    left_alone(&[(Format::Ours, &[1]), (Format::Text, &words)], Who::Nobody, &[notes()], Skip::Ours);
+    // Copied out of its own search box.
+    left_alone(&[(Format::Text, &words)], Who::Nobody, &[Who::App(app("Clips"))], Skip::Ours);
+}
+
+#[test]
+fn a_busy_or_empty_clipboard_is_no_trouble() {
+    let mut there = board(&[], notes());
+    assert_eq!(take(&mut there, &Rules::default(), &[notes()], ME), Err(Skip::Nothing));
+    there.0.lock().unwrap().busy = true;
+    assert_eq!(take(&mut there, &Rules::default(), &[notes()], ME), Err(Skip::Busy));
+    let mut blank = board(&[(Format::Text, &text(" \r\n\t")), (Format::Other(7), b"x")], notes());
+    assert_eq!(take(&mut blank, &Rules::default(), &[notes()], ME), Err(Skip::Nothing));
+}
+
+#[test]
+fn far_too_much_is_left_alone() {
+    let mut there = board(&[(Format::Text, &text(&"x".repeat(MOST_TEXT + 1)))], notes());
+    assert_eq!(take(&mut there, &Rules::default(), &[notes()], ME), Err(Skip::TooBig));
+    let mut there = board(&[(Format::Text, &text(&"x".repeat(MOST_TEXT)))], notes());
+    assert!(take(&mut there, &Rules::default(), &[notes()], ME).is_ok());
+    // Few letters, but three bytes for each of them.
+    let mut there = board(&[(Format::Text, &text(&"€".repeat(MOST_TEXT / 2)))], notes());
+    assert_eq!(take(&mut there, &Rules::default(), &[notes()], ME), Err(Skip::TooBig));
+    let many: Vec<String> = (0..1001).map(|n| format!("C:\\{n}")).collect();
+    let mut there = board(&[(Format::Files, &shapes::files_bytes(&many))], notes());
+    assert_eq!(take(&mut there, &Rules::default(), &[notes()], ME), Err(Skip::TooBig));
+}
+
+#[test]
+fn files_go_before_text_and_text_before_pictures() {
+    let paths = vec!["C:\\Made up\\Plan.pdf".to_owned(), "D:\\Größe ✓.txt".to_owned()];
+    let (files, words) = (shapes::files_bytes(&paths), text("Plan.pdf"));
+    let mut there = board(&[(Format::Dib, &[0]), (Format::Text, &words), (Format::Files, &files)], notes());
+    assert_eq!(take(&mut there, &Rules::default(), &[notes()], ME).unwrap().raw, Raw::Files(paths));
+    let mut there = board(&[(Format::Png, &[0]), (Format::Text, &words)], notes());
+    assert_eq!(take(&mut there, &Rules::default(), &[notes()], ME).unwrap().raw, Raw::Text("Plan.pdf".into()));
+    let mut there = board(&[(Format::Dib, &[5]), (Format::DibV5, &[6])], notes());
+    assert!(matches!(take(&mut there, &Rules::default(), &[notes()], ME).unwrap().raw, Raw::Dib(bytes) if *bytes == [5]));
+    assert_eq!(take(&mut there, &Rules { pictures: false, ..Default::default() }, &[notes()], ME), Err(Skip::Nothing));
+}
+
+#[test]
+fn paths_and_text_that_make_no_sense_are_no_trouble() {
+    for bytes in [&[][..], &[20], &[20, 0, 0, 0], &[0xFF; 20], &[0xFF; 40]] {
+        assert!(shapes::files(bytes).is_empty());
+    }
+    // The old way of writing them, one byte a letter.
+    let old = [&[20u8, 0, 0, 0][..], &[0; 16], b"C:\\a.txt\0C:\\b.txt\0\0"].concat();
+    assert_eq!(shapes::files(&old), ["C:\\a.txt", "C:\\b.txt"]);
+    assert_eq!(shapes::text(&[0x41, 0, 0x42]), "A");
+    assert_eq!(shapes::text(&[0, 0xD8, 0x41, 0]), "\u{FFFD}A");
+}
+
+#[test]
+fn links_and_colours_are_told_from_text() {
+    for link in ["https://example.com", " http://example.com/a?b=c#d \n", "www.example.com/x", "http://localhost:3000/", "HTTPS://EXAMPLE.COM", "https://[::1]/x"] {
+        assert!(is_link(link), "{link}");
+    }
+    for no in ["example.com", "https://", "https://x", "www.", "see https://example.com now", "https:// example.com", "report.pdf", "ftp", "", "€€€", "www.€"] {
+        assert!(!is_link(no), "{no}");
+    }
+    for colour in ["#fff", "#FFFA", "#3f82ee", "#3f82eeff", " #abc ", "rgb(1, 2, 3)", "rgba(1,2,3,.5)", "hsl(210deg 50% 40% / 0.5)"] {
+        assert!(is_colour(colour), "{colour}");
+    }
+    for no in ["#", "#ff", "#fffff", "#ggg", "abc", "rgb()", "rgb(1,2)", "rgb(a,b,c)", "#1 thing", "rgb(1,2,3", "rgb(nan,1,2)"] {
+        assert!(!is_colour(no), "{no}");
+    }
+    assert_eq!(Body::of_text("#fff".into()), Body::Colour("#fff".into()));
+}
+
+#[test]
+fn how_long_ago_is_short() {
+    assert_eq!([0, 59, 60, 3599, 3600, 86_399, 86_400, 40 * 86_400].map(|gone| ago(1_000, 1_000 + gone)), ["now", "now", "1m", "59m", "1h", "23h", "1d", "40d"]);
+    assert_eq!(ago(2_000, 1_000), "now", "the clock went back");
+}
+
+mod pictures {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+    use zeroize::Zeroizing;
+
+    fn made_up(wide: u32, high: u32) -> RgbaImage {
+        RgbaImage::from_fn(wide, high, |x, y| Rgba([(x * 7) as u8, (y * 11) as u8, (x + y) as u8, 255]))
+    }
+
+    fn dib(bytes: Vec<u8>) -> Raw {
+        Raw::Dib(Zeroizing::new(bytes))
+    }
+
+    /// The oldest and commonest way: 40 bytes in front, from the bottom up or the top down.
+    fn plain_dib(picture: &RgbaImage, bits: u16, down: bool, solid: u8) -> Vec<u8> {
+        let (wide, high) = picture.dimensions();
+        let mut out = Vec::new();
+        out.extend(40u32.to_le_bytes());
+        out.extend(wide.to_le_bytes());
+        out.extend((if down { -(high as i32) } else { high as i32 }).to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(bits.to_le_bytes());
+        out.extend([0; 24]);
+        for i in 0..high {
+            let y = if down { i } else { high - 1 - i };
+            let start = out.len();
+            for x in 0..wide {
+                let [r, g, b, _] = picture.get_pixel(x, y).0;
+                out.extend([b, g, r]);
+                if bits == 32 {
+                    out.push(solid);
+                }
+            }
+            while (out.len() - start) % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_way_a_picture_comes_gives_the_same_one() {
+        let picture = made_up(13, 7);
+        let whole = shapes::shot_of(&picture).unwrap();
+        for (bits, down, solid) in [(24, false, 0), (24, true, 0), (32, false, 0), (32, true, 0), (32, false, 255)] {
+            let shot = shapes::shot(&dib(plain_dib(&picture, bits, down, solid))).unwrap();
+            assert_eq!(shot, whole, "{bits} {down} {solid}");
+        }
+        assert_eq!(shapes::shot(&dib(shapes::dib_v5(&picture))).unwrap(), whole);
+        // Some programs repeat which bits are which colour behind the header.
+        let mut twice = shapes::dib_v5(&picture);
+        let masks = twice[40..52].to_vec();
+        twice.splice(124..124, masks);
+        assert_eq!(shapes::shot(&dib(twice)).unwrap(), whole);
+        // Windows may give a little more room than was asked for.
+        let mut longer = shapes::dib_v5(&picture);
+        longer.extend([0; 12]);
+        assert_eq!(shapes::shot(&dib(longer)).unwrap(), whole);
+        assert_eq!(shapes::shot(&Raw::Png(Zeroizing::new(whole.png.clone()))).unwrap(), whole);
+        assert_eq!(shapes::picture(&whole.png).unwrap(), picture);
+    }
+
+    #[test]
+    fn see_through_dots_survive_going_back() {
+        let mut picture = made_up(5, 5);
+        picture.put_pixel(2, 3, Rgba([10, 20, 30, 128]));
+        let shot = shapes::shot(&dib(shapes::dib_v5(&picture))).unwrap();
+        assert_eq!(shapes::picture(&shot.png).unwrap(), picture);
+    }
+
+    #[test]
+    fn the_small_one_fills_a_row_and_is_never_bigger() {
+        for ((wide, high), small) in [((3840, 2160), (576, 324)), ((1000, 4000), (576, 384)), ((4000, 100), (576, 100)), ((40, 30), (40, 30)), ((1000, 50), (576, 29)), ((100, 3000), (6, 192))] {
+            let shot = shapes::shot_of(&made_up(wide, high)).unwrap();
+            assert_eq!(shapes::picture(&shot.small).unwrap().dimensions(), small, "{wide} x {high}");
+            assert_eq!((shot.wide, shot.high), (wide, high));
+        }
+    }
+
+    #[test]
+    fn nonsense_and_monsters_are_left_out() {
+        for bytes in [vec![], vec![40], vec![0xFF; 200], plain_dib(&made_up(9, 9), 32, false, 0)[..100].to_vec()] {
+            assert!(shapes::shot(&Raw::Png(Zeroizing::new(bytes.clone()))).is_none());
+            let _ = shapes::shot(&dib(bytes));
+        }
+        // It says it's 60,000 by 60,000, and must be turned down without room being made for it.
+        let mut huge = plain_dib(&made_up(1, 1), 32, false, 0);
+        huge[4..8].copy_from_slice(&60_000u32.to_le_bytes());
+        huge[8..12].copy_from_slice(&60_000u32.to_le_bytes());
+        assert!(shapes::shot(&dib(huge)).is_none());
+    }
+}
+
+#[test]
+fn those_with_secrets_can_count_for_longer_but_never_shorter() {
+    let mut fronts = Fronts::default();
+    fronts.came(Who::App(app("Stash")), 0);
+    fronts.came(notes(), 1000);
+    fronts.came(Who::App(app("Browser")), 1100);
+    let names = |fronts: &mut Fronts, now, after| fronts.lately(now, after).len();
+    assert_eq!(names(&mut fronts, 1000 + LATELY, 0), 3, "less than two seconds can't be asked for");
+    assert_eq!(fronts.lately(5000, 10_000), [Who::App(app("Stash")), Who::App(app("Browser"))]);
+    assert_eq!(names(&mut fronts, 11_000, 10_000), 2);
+    assert_eq!(names(&mut fronts, 11_001, 10_000), 1);
+}
+
+#[test]
+fn only_the_wanted_kinds_are_taken() {
+    let taken = |rules: Rules, words: &str| take(&mut board(&[(Format::Text, &text(words))], notes()), &rules, &[notes()], ME).map(|taken| taken.raw);
+    let without = |what: fn(&mut Rules)| {
+        let mut rules = Rules::default();
+        what(&mut rules);
+        rules
+    };
+    assert_eq!(taken(without(|r| r.text = false), "Hello"), Err(Skip::Nothing));
+    assert!(taken(without(|r| r.text = false), "https://example.com/a").is_ok());
+    assert_eq!(taken(without(|r| r.links = false), "https://example.com/a"), Err(Skip::Nothing));
+    assert!(taken(without(|r| r.links = false), "Hello").is_ok());
+    assert_eq!(taken(without(|r| r.trim = true), "  \r\n Hello  you \t\n"), Ok(Raw::Text("Hello  you".into())));
+    assert_eq!(taken(Rules::default(), "  Hello "), Ok(Raw::Text("  Hello ".into())));
+}
+
+#[test]
+fn a_pause_is_over_when_its_time_has_come() {
+    let rules = Rules { paused: true, until: Some(100), ..Default::default() };
+    assert!(rules.clone().at(99).paused && !rules.at(100).paused);
+    assert!(Rules { paused: true, ..Default::default() }.at(u64::MAX).paused);
+    assert!(!Rules { until: Some(100), ..Default::default() }.at(1).paused);
+}

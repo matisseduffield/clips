@@ -1,0 +1,1467 @@
+//! The popup without a window: frames are run by hand, and what's drawn is read back. The clipboard is made up, and so is every copy.
+
+use super::{pictures::Paper, *};
+use clips::{board::Format, clip::Clip, keeper::New, prefs::Height};
+use eframe::egui::{Event as E, PointerButton, RawInput, Shape};
+use settings::{Ask, Section};
+use std::{cell::Cell, path::PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use zeroize::Zeroizing;
+
+pub const NOW: u64 = 1_800_000_000;
+
+thread_local! {
+    /// What Windows would have been asked for.
+    static KEYS: Cell<bool> = const { Cell::new(false) };
+    static HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static SOUNDS: Cell<usize> = const { Cell::new(0) };
+    static BACK: Cell<usize> = const { Cell::new(0) };
+    /// How often it was said that the popup has the focus, and how often it was put somewhere.
+    static FOCUS: Cell<usize> = const { Cell::new(0) };
+    static PLACED: Cell<usize> = const { Cell::new(0) };
+}
+/// Pasting happens on another thread. Only one test does.
+static PASTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Not locked by Windows, as nothing here is worth it.
+struct Open;
+
+impl Guard for Open {
+    fn lock(&self, key: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(key.to_vec())
+    }
+    fn unlock(&self, locked: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        Ok(Zeroizing::new(locked.to_vec()))
+    }
+}
+
+pub struct Screen {
+    pub ctx: egui::Context,
+    pub app: App,
+    pub tell: mpsc::Sender<Event>,
+    pub board: Memory,
+    done: mpsc::Receiver<()>,
+    folder: PathBuf,
+    time: f64,
+    texts: Vec<(String, Rect)>,
+    ink: Rect,
+    /// Upright lines.
+    thin: Vec<Rect>,
+    delay: Duration,
+    pub paper: Paper,
+    focused: bool,
+}
+
+impl Screen {
+    pub fn empty(scale: f32) -> Self {
+        Self::start(scale, |_| {})
+    }
+
+    pub fn full(scale: f32) -> Self {
+        let mut screen = Self::empty(scale);
+        screen.app.keep(|keeper| demo::fill_at(keeper, NOW));
+        screen.open(false);
+        screen
+    }
+
+    /// `before` may do something to the folder first.
+    pub fn start(scale: f32, before: impl FnOnce(&std::path::Path)) -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let folder = std::env::temp_dir().join(format!("clips-app-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed)));
+        std::fs::create_dir_all(&folder).unwrap();
+        before(&folder);
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        look::style(&ctx);
+        ctx.enable_accesskit();
+        ctx.options_mut(|o| o.warn_on_id_clash = true);
+        let (tell, events) = mpsc::channel();
+        let (send, done) = mpsc::channel();
+        let board = Memory::default();
+        let prefs = Prefs::default();
+        let engine = Engine::start(folder.clone(), &prefs, Box::new(Open), Box::new(board.clone()), move || {
+            let _ = send.send(());
+        });
+        let window = Window::of(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut app = App::with(window, engine, prefs, events);
+        app.start = |_| Ok(());
+        app.starts = || false;
+        app.keys = |on| {
+            KEYS.set(on);
+            true
+        };
+        app.hide = |_, on| {
+            HIDDEN.set(on);
+            true
+        };
+        app.running = || ["Browser", "Studio", "Stash", "Clips"].map(demo::source).to_vec();
+        app.icon = |_| None;
+        app.play = |_| SOUNDS.set(SOUNDS.get() + 1);
+        app.visible = |_| true;
+        app.whence = |_| Origin::Below;
+        app.focus = || FOCUS.set(FOCUS.get() + 1);
+        app.place = |_, _| PLACED.set(PLACED.get() + 1);
+        app.back = |_| BACK.set(BACK.get() + 1);
+        app.paste = |_| {
+            PASTED.fetch_add(1, Relaxed);
+        };
+        app.clock = || NOW;
+        let mut screen = Self { ctx, app, tell, board, done, folder, time: 0.0, texts: Vec::new(), ink: Rect::NOTHING, thin: Vec::new(), delay: Duration::MAX, paper: Paper::default(), focused: true };
+        screen.frame(Vec::new());
+        screen.open(false);
+        screen
+    }
+
+    pub fn open(&mut self, menu: bool) {
+        self.tell.send(Event::Opened { menu, again: false }).unwrap();
+        self.frame(Vec::new());
+        self.tell.send(Event::Shown).unwrap();
+        self.wait(1.0);
+    }
+
+    /// By Windows + V.
+    fn open_by_keys(&mut self) {
+        self.tell.send(Event::Keyed { again: false }).unwrap();
+        self.frame(Vec::new());
+        // Nobody is in front in a test.
+        self.app.front = Some(Front::nobody());
+        self.tell.send(Event::Shown).unwrap();
+        self.wait(1.0);
+    }
+
+    /// The settings, on that page.
+    pub fn settings(&mut self, section: Section) {
+        let ctx = self.ctx.clone();
+        self.app.open_settings(&ctx, section);
+        self.wait(1.0);
+    }
+
+    pub fn size(&self) -> Vec2 {
+        self.app.whole()
+    }
+
+    pub fn wait(&mut self, seconds: f32) {
+        for _ in 0..(seconds * 60.0).round() as usize {
+            self.frame(Vec::new());
+        }
+    }
+
+    pub fn frame(&mut self, events: Vec<E>) {
+        self.time += 1.0 / 60.0;
+        let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size())), time: Some(self.time), events, focused: self.focused, ..Default::default() };
+        input.viewports.entry(input.viewport_id).or_default().focused = Some(self.focused);
+        self.app.take_events(&self.ctx.clone());
+        let out = self.ctx.clone().run_ui(input, |ui| self.app.draw(ui));
+        self.delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
+        (self.texts, self.ink) = (Vec::new(), Rect::NOTHING);
+        fn read(shape: &Shape, clip: Rect, texts: &mut Vec<(String, Rect)>, ink: &mut Rect) {
+            match shape {
+                Shape::Vec(all) => all.iter().for_each(|s| read(s, clip, texts, ink)),
+                Shape::Text(t) if t.galley.text().is_empty() => {}
+                Shape::Text(t) => {
+                    let rect = t.visual_bounding_rect().intersect(clip);
+                    if rect.is_positive() {
+                        texts.push((t.galley.text().to_owned(), rect));
+                        *ink = ink.union(rect);
+                    }
+                }
+                Shape::Noop => {}
+                other => *ink = ink.union(other.visual_bounding_rect().intersect(clip)),
+            }
+        }
+        fn thin(shape: &Shape, all: &mut Vec<Rect>) {
+            match shape {
+                Shape::Vec(inside) => inside.iter().for_each(|s| thin(s, all)),
+                Shape::LineSegment { points, stroke } if points[0].x == points[1].x => all.push(Rect::from_two_pos(points[0], points[1]).expand2(vec2(stroke.width / 2.0, 0.0))),
+                _ => {}
+            }
+        }
+        self.thin.clear();
+        for shape in &out.shapes {
+            thin(&shape.shape, &mut self.thin);
+            read(&shape.shape, shape.clip_rect, &mut self.texts, &mut self.ink);
+        }
+        self.paper.take(out.textures_delta, out.shapes);
+        assert!(!self.texts.iter().any(|(t, _)| t.contains('🔥')), "two things share an id");
+    }
+
+    pub fn point(&mut self, at: Pos2) {
+        self.frame(vec![E::PointerMoved(at)]);
+        self.wait(0.5);
+    }
+
+    pub fn click(&mut self, at: Pos2) {
+        for pressed in [true, false] {
+            self.frame(vec![E::PointerMoved(at), E::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+    }
+
+    /// The middle of these words.
+    pub fn at(&self, words: &str) -> Pos2 {
+        self.texts.iter().find(|(text, _)| text.starts_with(words)).unwrap_or_else(|| panic!("no {words:?} in {:?}", self.words())).1.center()
+    }
+
+    pub fn press(&mut self, words: &str) {
+        self.click(self.at(words));
+        self.wait(0.5);
+    }
+
+    pub fn write(&mut self, words: &str) {
+        self.frame(vec![E::Text(words.into())]);
+        self.wait(0.5);
+    }
+
+    pub fn key(&mut self, key: Key) {
+        for pressed in [true, false] {
+            self.frame(vec![E::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }]);
+        }
+        self.wait(0.5);
+    }
+
+    pub fn wheel(&mut self, lines: f32) {
+        self.frame(vec![E::MouseWheel { source: egui::MouseWheelSource::Wheel, unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, lines), phase: egui::TouchPhase::Move, modifiers: Default::default() }]);
+    }
+
+    pub fn words(&self) -> Vec<&str> {
+        self.texts.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    fn has(&self, words: &str) -> bool {
+        self.words().iter().any(|text| text.starts_with(words))
+    }
+
+    fn clips(&self) -> Vec<Clip> {
+        self.app.keep(|keeper| keeper.clips().to_vec()).unwrap()
+    }
+
+    /// What was put on the made-up clipboard, once it is.
+    fn put(&self) -> String {
+        self.done.recv_timeout(Duration::from_secs(20)).expect("nothing was put back");
+        let inside = self.board.0.lock().unwrap();
+        assert_eq!(inside.all[0].0, Format::Ours);
+        inside.all.iter().find(|(format, _)| *format == Format::Text).map(|(_, bytes)| shapes::text(bytes)).unwrap_or_default()
+    }
+
+    fn away(&self) -> bool {
+        self.app.closed && !self.app.had_focus && self.app.shown.is_empty()
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        // The thread that keeps things may be holding a file for a moment longer.
+        *self.app.engine.state.lock().unwrap() = State::Broken(Broken::InUse, Box::new(Open));
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+const FIRST_LINE: &str = "Let’s meet at the old lighthouse";
+
+/// The middle of a row of text from the top, this far from the left.
+fn row(at: usize, x: f32) -> Pos2 {
+    pos2(ROOM + x, ROOM + 94.0 + OPTION * (at as f32 + 0.5))
+}
+
+#[test]
+fn it_looks_as_it_was_drawn_up() {
+    let s = Screen::full(1.0);
+    assert_eq!(s.words()[..6], ["Search", "All", "Text", "Links", "Images", "Files"]);
+    assert_eq!(s.size() - Vec2::splat(2.0 * ROOM), vec2(304.0, 8.0 + 36.0 + 8.0 + 34.0 + 8.0 + (5.0 * 38.0 + 96.0 + 2.0 * 4.0) + 8.0), "it ends with a whole row");
+    // The newest first, with how long ago at the end. No program is named anywhere.
+    assert_eq!(s.words()[6..10], [FIRST_LINE.to_owned() + " at 10", "now".into(), "example.com/tickets/spring-concert".into(), "1m".into()]);
+    for name in ["Browser", "Mail", "Notes", "Editor"] {
+        assert!(!s.has(name), "{name}");
+    }
+    // All the times end on one line.
+    for (text, rect) in s.texts.iter().filter(|(text, _)| ["now", "1m", "6m", "22m"].contains(&text.as_str())) {
+        assert!((rect.max.x - ROOM - 286.0).abs() < 2.0, "{text} {rect:?}");
+    }
+}
+
+#[test]
+fn a_click_puts_it_back_and_closes() {
+    let mut s = Screen::full(1.0);
+    let before = s.clips();
+    s.click(row(1, 100.0));
+    assert_eq!(s.put(), "https://example.com/tickets/spring-concert");
+    s.wait(0.2);
+    assert!(s.away());
+    assert_eq!(s.clips(), before, "it was recorded again");
+}
+
+#[test]
+fn a_picture_can_be_put_back_too() {
+    let mut s = Screen::full(1.0);
+    s.press("Images");
+    s.click(pos2(ROOM + 70.0, ROOM + 94.0 + 40.0));
+    assert_eq!(s.put(), "");
+    let formats: Vec<Format> = s.board.0.lock().unwrap().all.iter().map(|(format, _)| *format).collect();
+    assert_eq!(formats, [Format::Ours, Format::DibV5, Format::Png]);
+}
+
+#[test]
+fn the_bar_of_words_shows_one_kind() {
+    let mut s = Screen::full(1.0);
+    s.press("Links");
+    let lines: Vec<&str> = s.words()[6..].iter().step_by(2).copied().collect();
+    assert_eq!(lines, ["example.com/tickets/spring-concert", "maps.example.com/eastbridge/old-lighthouse", "birchandbloom.example/recipes/lemon-tart?serves=6"]);
+    s.press("Text");
+    assert!(s.has("#3F82EE") && s.has("rgb(139") && !s.has("example.com"));
+    s.press("Files");
+    assert_eq!(s.words()[6..], ["Harbour.jpg  and 2 more", "5h", "Invoice 0042.pdf", "4d"]);
+    s.press("Images");
+    assert_eq!(s.app.shown.len(), 4);
+    // Two beside each other, with as much between them as under them.
+    s.press("All");
+    assert_eq!(s.app.shown.len(), 15);
+}
+
+#[test]
+fn typing_searches_at_once_and_nothing_jumps() {
+    let mut s = Screen::full(1.0);
+    let size = s.size();
+    s.write("light");
+    s.write("house");
+    assert_eq!(s.app.shown.len(), 3, "{:?}", s.words());
+    assert_eq!(s.size(), size, "the popup changed its size while someone was typing");
+    s.key(Key::Enter);
+    assert_eq!(s.put(), "Let’s meet at the old lighthouse at 10");
+    // It starts afresh.
+    s.open(false);
+    assert_eq!((s.app.search.as_str(), s.app.shown.len()), ("", 15));
+}
+
+#[test]
+fn escape_goes_back_one_step_at_a_time() {
+    let mut s = Screen::full(1.0);
+    s.write("zzz");
+    assert!(s.has("Nothing found"));
+    s.key(Key::Escape);
+    assert!(!s.away() && s.has(FIRST_LINE));
+    s.key(Key::Escape);
+    assert!(!s.app.had_focus || s.app.shown.is_empty() || s.focused);
+    s.open(true);
+    s.press("Clear history");
+    s.key(Key::Escape);
+    assert_eq!(s.app.page, Page::Menu);
+    s.press("Settings");
+    assert_eq!(s.size(), settings::SETTINGS);
+    s.press("Privacy");
+    s.press("Ignored apps");
+    assert!(s.app.settings.unwrap().ignored);
+    s.key(Key::Escape);
+    assert!(!s.app.settings.unwrap().ignored);
+    s.press("History");
+    s.press("Clear history");
+    s.key(Key::Escape);
+    assert_eq!(s.app.settings.unwrap().ask, None);
+    s.key(Key::Escape);
+    assert!(s.app.settings.is_none());
+}
+
+#[test]
+fn a_popup_without_the_focus_goes_when_it_is_told_to() {
+    let mut s = Screen::full(1.0);
+    s.tell.send(Event::Closed).unwrap();
+    s.wait(0.5);
+    s.focused = false;
+    FOCUS.set(0);
+    s.open(false);
+    s.wait(2.0);
+    // By itself it can't know, so it's still being watched from outside.
+    assert!(!s.away() && !s.app.had_focus && FOCUS.get() == 0);
+    s.tell.send(Event::Closed).unwrap();
+    s.wait(0.5);
+    assert!(s.away());
+    // Told before it could be seen, it goes too.
+    s.tell.send(Event::Opened { menu: false, again: false }).unwrap();
+    s.frame(Vec::new());
+    s.tell.send(Event::Closed).unwrap();
+    s.wait(0.5);
+    assert!(s.away());
+    // With the focus it says so once, and goes when that's lost.
+    s.open(false);
+    s.focused = true;
+    s.wait(1.0);
+    assert_eq!(FOCUS.get(), 1);
+    std::thread::sleep(Duration::from_millis(260));
+    s.focused = false;
+    s.wait(0.5);
+    assert!(s.away());
+}
+
+#[test]
+fn escape_closes_it_once_it_has_the_focus() {
+    let mut s = Screen::full(1.0);
+    s.key(Key::Escape);
+    assert!(s.away());
+}
+
+#[test]
+fn started_with_windows_it_stays_away() {
+    let mut s = Screen::empty(1.0);
+    // As after a quiet start.
+    (s.app.waiting, s.app.unseen) = (true, true);
+    PLACED.set(0);
+    s.wait(1.0);
+    for event in [Event::Due, Event::Locked, Event::Middle, Event::Closed] {
+        s.tell.send(event).unwrap();
+        s.wait(0.2);
+    }
+    s.app.keep(|keeper| demo::fill_at(keeper, NOW));
+    s.app.engine.heard.fetch_add(1, Relaxed);
+    s.wait(1.0);
+    assert!(s.app.waiting && PLACED.get() == 0, "it came into view by itself");
+    s.open(false);
+    assert!(!s.app.waiting && PLACED.get() > 0);
+}
+
+#[test]
+fn the_text_cursor_keeps_off_the_word_search() {
+    for scale in [1.0, 1.5] {
+        let mut s = Screen::full(scale);
+        // The cursor blinks, and is the only thing as thin as this.
+        s.wait(0.1);
+        let word = s.texts.iter().find(|(text, _)| text == "Search").unwrap().1;
+        let cursor = s.thin.iter().find(|line| (line.center().y - word.center().y).abs() < 3.0 && line.right() < word.right()).copied().expect("no cursor");
+        let gap = word.left() - cursor.right();
+        assert!((2.5..=4.5).contains(&gap), "{gap} between {cursor:?} and {word:?}");
+        assert!(cursor.left() >= ROOM + 8.0 + 10.0, "{cursor:?}");
+    }
+}
+
+#[test]
+fn the_arrows_choose_and_delete_deletes() {
+    let mut s = Screen::full(1.0);
+    for _ in 0..3 {
+        s.key(Key::ArrowDown);
+    }
+    s.key(Key::ArrowUp);
+    assert_eq!(s.app.chosen, Some(1));
+    s.key(Key::Delete);
+    assert_eq!(s.clips().len(), 14);
+    assert!(!s.has("example.com/tickets"));
+    for _ in 0..30 {
+        s.key(Key::ArrowDown);
+    }
+    assert_eq!(s.app.chosen, Some(13));
+    // It went along with the list.
+    let last = places_of(&s).last().copied().unwrap();
+    assert!((s.app.scroll + s.app.high - last.bottom()).abs() < 1.0);
+    // Delete is for the letters too, while nothing is chosen.
+    let mut s = Screen::full(1.0);
+    s.write("a");
+    s.key(Key::Delete);
+    assert_eq!(s.clips().len(), 15);
+}
+
+fn places_of(s: &Screen) -> Vec<Rect> {
+    history::places_for_tests(&s.app.shown, s.app.filter == Filter::Images)
+}
+
+#[test]
+fn pointing_turns_the_time_into_a_pin() {
+    let mut s = Screen::full(1.0);
+    s.point(row(2, 100.0));
+    assert!(!s.has("6m"), "the time is still there");
+    assert!(s.has("22m"), "the next row's is gone");
+    let before = s.texts.iter().find(|(text, _)| text.starts_with("Milk")).unwrap().1;
+    s.click(row(2, 288.0 + 8.0 - 17.0));
+    s.wait(0.5);
+    assert!(s.clips()[2].pinned && !s.away(), "a click on the pin is only for the pin");
+    assert!(s.board.0.lock().unwrap().all.is_empty());
+    s.point(pos2(ROOM + 100.0, ROOM + 20.0));
+    assert!(!s.has("6m"), "a pinned one shows its pin all the time");
+    assert_eq!(s.texts.iter().find(|(text, _)| text.starts_with("Milk")).unwrap().1, before, "the words moved");
+    // And typing still goes to the search box.
+    s.write("lemon");
+    assert_eq!(s.app.shown.len(), 2);
+}
+
+#[test]
+fn more_than_eight_rows_scroll() {
+    let mut s = Screen::full(1.0);
+    assert!(!s.has("Invoice"));
+    s.point(row(3, 100.0));
+    for _ in 0..20 {
+        s.wheel(-1.0);
+    }
+    s.wait(0.5);
+    assert!(s.has("Invoice") && s.has("12 Harbour Lane") && !s.has(FIRST_LINE));
+    // What has gone under the bar can't be pressed there.
+    for y in [20.0, 70.0, 82.0] {
+        s.click(pos2(ROOM + 40.0, ROOM + y));
+        assert!(!s.away(), "{y}");
+    }
+}
+
+#[test]
+fn gaps_are_even() {
+    let s = Screen::full(1.0);
+    let all = places_of(&s);
+    let picture = |at: usize| matches!(s.app.shown[at].face, Face::Picture { .. });
+    for at in 1..all.len() {
+        let gap = all[at].top() - all[at - 1].bottom();
+        assert_eq!(gap, if picture(at) || picture(at - 1) { 4.0 } else { 0.0 });
+        assert_eq!(all[at].height(), if picture(at) { 96.0 } else { 38.0 });
+        assert_eq!((all[at].left(), all[at].width()), (0.0, 288.0));
+    }
+    let mut s = s;
+    s.press("Images");
+    let grid = places_of(&s);
+    assert_eq!((grid[1].left() - grid[0].right(), grid[2].top() - grid[0].bottom(), grid[1].right()), (8.0, 8.0, 288.0));
+}
+
+#[test]
+fn an_empty_page_has_something_to_press() {
+    let mut s = Screen::empty(1.0);
+    assert!(s.has("Nothing copied yet"));
+    s.press("Add an example");
+    assert_eq!(s.clips().len(), 1);
+    assert!(s.has("Click me to copy me"));
+    for (filter, words) in [("Links", "No links yet"), ("Images", "No images yet"), ("Files", "No files yet")] {
+        s.press(filter);
+        assert!(s.has(words));
+        s.press("Show all");
+        assert!(s.has("Click me"));
+    }
+    s.write("zzz");
+    s.press("Clear search");
+    assert!(s.has("Click me"));
+}
+
+#[test]
+fn pausing_is_said_and_undone_in_one_press() {
+    let mut s = Screen::full(1.0);
+    let size = s.size();
+    s.open(true);
+    s.press("Pause");
+    assert!(s.app.engine.rules.lock().unwrap().paused && s.has("Resume"));
+    assert!(Prefs::load(&s.folder).paused, "it stays so after a restart");
+    s.open(false);
+    assert!(s.has("Paused") && s.size().y > size.y);
+    s.press("Resume");
+    assert!(!s.app.engine.rules.lock().unwrap().paused && !s.has("Paused"));
+    assert_eq!(s.size(), size);
+}
+
+#[test]
+fn clearing_asks_first_and_leaves_pinned_ones() {
+    let mut s = Screen::full(1.0);
+    s.open(true);
+    s.press("Clear history");
+    assert!(s.has("Clear history?") && s.has("Pinned copies stay."));
+    s.press("Keep it");
+    assert_eq!((s.app.page, s.clips().len()), (Page::Menu, 15));
+    s.press("Clear history");
+    let button = s.texts.iter().find(|(text, _)| text == "Clear").unwrap().1.center();
+    s.click(button);
+    s.wait(0.5);
+    assert_eq!((s.app.page, s.clips().len()), (Page::History, 1));
+    s.open(true);
+    s.press("Clear history");
+    s.press("Pinned ones too");
+    assert!(s.has("Everything goes"));
+    s.click(s.texts.iter().find(|(text, _)| text == "Clear").unwrap().1.center());
+    s.wait(0.5);
+    assert!(s.clips().is_empty() && s.has("Nothing copied yet"));
+}
+
+/// What's saved now, as the next start would find it.
+fn saved(s: &Screen) -> Prefs {
+    Prefs::load(&s.folder)
+}
+
+#[test]
+fn fewer_copies_are_asked_about_first() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::History);
+    assert!(s.has("15 copies"));
+    // Nothing is older than that, so there's nothing to ask.
+    s.press("90 days");
+    assert_eq!((saved(&s).days, s.app.settings.unwrap().ask), (90, None));
+    s.press("Always");
+    assert_eq!((saved(&s).days, s.app.keep(|keeper| keeper.limits.days)), (0, Some(0)));
+    s.press("1 day");
+    let Some(Ask::Fewer { days: 1, count: 500, gone }) = s.app.settings.unwrap().ask else { panic!("{:?}", s.app.settings) };
+    let old = s.clips().iter().filter(|clip| !clip.pinned && NOW - clip.fresh >= 86_400).count();
+    assert_eq!(gone, old);
+    assert!(s.has(&format!("{old} copies will be deleted.")), "{:?}", s.words());
+    s.press("Cancel");
+    assert_eq!((saved(&s).days, s.clips().len()), (0, 15));
+    s.press("1 day");
+    s.click(s.texts.iter().find(|(text, _)| text == "Delete").unwrap().1.center());
+    s.wait(0.5);
+    assert_eq!((saved(&s).days, s.app.keep(|keeper| keeper.limits.days)), (1, Some(1)));
+    assert!(s.clips().len() == 15 - old && s.clips().iter().any(|clip| clip.pinned));
+}
+
+#[test]
+fn how_many_are_kept_is_asked_about_too() {
+    let mut s = Screen::full(1.0);
+    s.app.keep(|keeper| (0..100).for_each(|at| drop(keeper.add(New::Text(format!("Line {at}")), demo::source("Notes"), NOW).unwrap())));
+    s.settings(Section::History);
+    s.press("2000");
+    assert_eq!(saved(&s).count, 2000);
+    s.press("100");
+    assert!(matches!(s.app.settings.unwrap().ask, Some(Ask::Fewer { count: 100, gone: 15, .. })), "{:?}", s.app.settings);
+    s.click(s.texts.iter().find(|(text, _)| text == "Delete").unwrap().1.center());
+    s.wait(0.5);
+    assert_eq!((saved(&s).count, s.app.keep(|keeper| keeper.limits.count)), (100, Some(100)));
+    assert_eq!(s.clips().len(), 100);
+}
+
+#[test]
+fn every_switch_of_the_history_works_and_is_saved() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::History);
+    let chip = |s: &Screen, name: &str| s.texts.iter().filter(|(text, _)| text == name).last().unwrap().1.center();
+    for name in ["Text", "Links", "Images", "Files"] {
+        s.click(chip(&s, name));
+        s.wait(0.5);
+    }
+    let rules = s.app.engine.rules.lock().unwrap().clone();
+    assert!(!rules.text && !rules.links && !rules.pictures && !rules.files);
+    let there = saved(&s);
+    assert!(!there.text && !there.links && !there.pictures && !there.files);
+    s.click(chip(&s, "Links"));
+    s.wait(0.5);
+    assert!(s.app.engine.rules.lock().unwrap().links);
+    s.press("Pinned on top");
+    assert!(saved(&s).pinned_top);
+    s.open(false);
+    assert!(s.has("12 Harbour Lane") && s.app.shown[0].pinned && !s.app.shown[1].pinned);
+    s.settings(Section::History);
+    s.press("Pinned on top");
+    s.open(false);
+    assert!(!s.app.shown[0].pinned);
+}
+
+#[test]
+fn advanced_options_are_behind_one_switch() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::History);
+    assert!(!s.has("Largest image"));
+    s.press("Advanced options");
+    assert!(saved(&s).advanced);
+    s.press("5 MB");
+    assert_eq!(s.app.engine.rules.lock().unwrap().most_picture, 5 << 20);
+    s.press("Move repeated copies");
+    assert_eq!(s.app.keep(|keeper| keeper.to_top), Some(false));
+    s.press("Remove extra spaces");
+    assert!(s.app.engine.rules.lock().unwrap().trim);
+    let there = saved(&s);
+    assert_eq!((there.largest, there.to_top, there.trim), (5, false, true));
+    // The same switch everywhere.
+    s.press("Privacy");
+    s.press("10 s");
+    assert_eq!((s.app.engine.rules.lock().unwrap().after, saved(&s).after), (10_000, 10));
+    s.press("General");
+    assert!(s.has("Reset settings"));
+    s.press("Advanced options");
+    assert!(!s.has("Reset settings") && !saved(&s).advanced);
+}
+
+#[test]
+fn resetting_asks_and_leaves_what_protects() {
+    let mut s = Screen::full(1.0);
+    s.app.prefs = Prefs { days: 0, count: 2000, sounds: true, keys: false, paste: false, at_mouse: true, clear_after: true, hidden: true, after: 30, advanced: true, trim: true, ..Prefs::default() };
+    s.app.prefs.ignore(&demo::source("Mail"), true);
+    s.settings(Section::General);
+    s.press("Reset settings");
+    assert!(s.has("Your copies stay."), "{:?}", s.words());
+    s.press("Cancel");
+    assert!(s.app.prefs.trim);
+    s.press("Reset settings");
+    s.click(s.texts.iter().find(|(text, _)| text == "Reset").unwrap().1.center());
+    s.wait(0.5);
+    let there = saved(&s);
+    assert_eq!(there, Prefs { hidden: true, after: 30, advanced: true, ignore: vec![demo::source("Mail")], ..Prefs::default() });
+    assert!(KEYS.get() && s.clips().len() == 15);
+}
+
+#[test]
+fn the_keys_can_be_given_back_and_refused() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::General);
+    s.press("Open with Windows + V");
+    assert!(!KEYS.get() && !saved(&s).keys);
+    // What only matters with them goes along.
+    assert!(!s.has("When I pick a copy") && !s.has("Open at"));
+    s.press("Open with Windows + V");
+    assert!(KEYS.get() && saved(&s).keys && s.has("Open at"));
+    s.press("Open with Windows + V");
+    s.app.keys = |_| false;
+    s.press("Open with Windows + V");
+    assert!(s.has("Windows won’t share Windows + V") && !s.has("Open at") && s.app.keys_refused);
+}
+
+#[test]
+fn a_pick_after_the_keys_is_pasted() {
+    let mut s = Screen::full(1.0);
+    let count = |s: &Screen| {
+        s.put();
+        PASTED.load(Relaxed)
+    };
+    // The keyboard is enough: it's in the search box, and the arrows and Enter do the rest.
+    s.open_by_keys();
+    s.write("lemon");
+    s.key(Key::ArrowDown);
+    s.key(Key::Enter);
+    assert_eq!((count(&s), BACK.get()), (1, 1));
+    // Opened by the icon, nobody is there to paste into. The keyboard still goes to the last one used.
+    s.open(false);
+    s.click(row(0, 100.0));
+    assert_eq!((count(&s), BACK.get()), (1, 2));
+    s.settings(Section::General);
+    s.press("Copy it");
+    assert!(!saved(&s).paste);
+    s.open_by_keys();
+    s.click(row(0, 100.0));
+    assert_eq!((count(&s), BACK.get()), (1, 3));
+    // Nothing is pasted if it couldn't be copied.
+    s.app.prefs.paste = true;
+    s.open_by_keys();
+    s.board.0.lock().unwrap().busy = true;
+    s.click(row(0, 100.0));
+    s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(PASTED.load(Relaxed), 1);
+    // Escape only gives the keyboard back.
+    s.open_by_keys();
+    s.key(Key::Escape);
+    assert_eq!((PASTED.load(Relaxed), BACK.get()), (1, 5));
+}
+
+#[test]
+fn the_keys_open_the_history_over_the_settings() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::About);
+    s.open_by_keys();
+    assert!(s.app.settings.is_none() && s.has(FIRST_LINE));
+}
+
+#[test]
+fn over_the_settings_the_history_takes_the_keyboard_at_once() {
+    // Of its own: other tests paste at the same time.
+    static PASTES: AtomicUsize = AtomicUsize::new(0);
+    let mut s = Screen::full(1.0);
+    s.app.paste = |_| {
+        PASTES.fetch_add(1, Relaxed);
+    };
+    s.settings(Section::General);
+    s.open_by_keys();
+    s.write("lemon");
+    s.key(Key::ArrowDown);
+    s.key(Key::Enter);
+    s.put();
+    assert_eq!((PASTES.load(Relaxed), BACK.get()), (1, 1));
+    // And Escape: first what's typed, then away.
+    s.settings(Section::General);
+    s.open_by_keys();
+    s.write("lemon");
+    s.key(Key::Escape);
+    assert!(!s.app.closed && s.app.search.is_empty());
+    s.key(Key::Escape);
+    s.wait(1.0);
+    assert!(s.app.closed);
+}
+
+#[test]
+fn escape_gives_the_keyboard_back_however_it_was_opened() {
+    let mut s = Screen::full(1.0);
+    for (times, menu) in [(1, false), (2, true)] {
+        s.open(menu);
+        s.key(Key::Escape);
+        s.wait(1.0);
+        assert!(s.app.closed);
+        assert_eq!(BACK.get(), times, "menu: {menu}");
+    }
+}
+
+#[test]
+fn a_click_elsewhere_keeps_the_keyboard_where_it_was_clicked() {
+    let mut s = Screen::full(1.0);
+    // Another window took the focus, or it was told that someone clicked beside it before it ever had it.
+    s.open_by_keys();
+    std::thread::sleep(Duration::from_millis(260));
+    s.focused = false;
+    s.wait(1.0);
+    assert!(s.app.closed);
+    s.focused = true;
+    s.open_by_keys();
+    s.tell.send(Event::Closed).unwrap();
+    s.wait(1.0);
+    assert!(s.app.closed);
+    assert_eq!(BACK.get(), 0);
+}
+
+#[test]
+fn the_keys_close_it_while_it_has_the_focus() {
+    // Of its own: other tests paste at the same time.
+    static PASTES: AtomicUsize = AtomicUsize::new(0);
+    let mut s = Screen::full(1.0);
+    s.app.paste = |_| {
+        PASTES.fetch_add(1, Relaxed);
+    };
+    for _ in 0..3 {
+        s.open_by_keys();
+        assert!(s.app.had_focus && !s.app.closed);
+        s.write("lemon");
+        s.tell.send(Event::Closed).unwrap();
+        s.wait(1.0);
+        assert!(s.app.closed && s.app.search.is_empty() && s.app.front.is_none());
+    }
+    // It pasted nothing.
+    assert_eq!(PASTES.load(Relaxed), 0);
+}
+
+#[test]
+fn the_rest_of_general_works() {
+    let mut s = Screen::full(1.0);
+    let normal = s.size().y;
+    s.settings(Section::General);
+    s.press("Mouse");
+    assert!(saved(&s).at_mouse);
+    s.press("Taskbar");
+    assert!(!saved(&s).at_mouse);
+    for (name, height) in [("Short", Height::Short), ("Tall", Height::Tall)] {
+        s.settings(Section::General);
+        s.press(name);
+        assert_eq!(saved(&s).height, height);
+        s.open(false);
+        assert_eq!(s.size().y > normal, height == Height::Tall, "{name}");
+        assert!((s.size().y - normal).abs() > OPTION);
+    }
+    s.settings(Section::General);
+    assert_eq!(SOUNDS.get(), 0, "sounds are off until they're wanted");
+    s.press("Sounds");
+    assert!(saved(&s).sounds && SOUNDS.get() == 1);
+    s.press("Start with Windows");
+    assert!(s.app.along);
+    s.app.start = |_| Err("no".into());
+    s.press("Start with Windows");
+    assert!(s.app.along && s.has("Windows refused that"));
+    s.open(false);
+    let before = SOUNDS.get();
+    s.click(row(0, 100.0));
+    assert_eq!(SOUNDS.get(), before + 1);
+}
+
+#[test]
+fn a_pause_ends_by_itself() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::Privacy);
+    s.press("10 min");
+    assert!(s.has("Paused") && s.has("10 min left"));
+    assert_eq!((saved(&s).paused, saved(&s).until), (true, Some(NOW + 600)));
+    let rules = s.app.engine.rules.lock().unwrap().clone();
+    assert!(rules.clone().at(NOW + 599).paused && !rules.at(NOW + 600).paused);
+    s.app.clock = || NOW + 300;
+    s.tell.send(Event::Due).unwrap();
+    s.wait(0.5);
+    assert!(s.app.prefs.paused && s.has("5 min left"));
+    s.app.clock = || NOW + 600;
+    s.tell.send(Event::Due).unwrap();
+    s.wait(0.5);
+    assert!(!s.app.prefs.paused && !saved(&s).paused && s.has("1 hour"));
+    s.press("Until I resume");
+    assert_eq!((saved(&s).paused, saved(&s).until), (true, None));
+    s.press("Resume");
+    assert!(!saved(&s).paused && !s.app.engine.rules.lock().unwrap().paused);
+}
+
+#[test]
+fn the_rest_of_privacy_works() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::Privacy);
+    assert!(s.has("Encrypted") && s.has("Only on this PC"));
+    s.press("Hide from screenshots");
+    assert!(HIDDEN.get() && saved(&s).hidden);
+    s.app.hide = |_, _| false;
+    s.press("Hide from screenshots");
+    assert!(saved(&s).hidden && s.has("Windows wouldn’t do that"), "it says it's off, and it isn't");
+    s.press("Clear when I quit");
+    assert!(saved(&s).clear_after && s.app.clear_after.load(Relaxed));
+    Engine::last_clear(&s.app.engine.state);
+    let left = Keeper::open(&s.folder, Box::new(Open)).map_err(|(why, _)| why).unwrap();
+    assert_eq!(left.clips().len(), 1);
+    assert!(left.clips()[0].pinned);
+}
+
+#[test]
+fn programs_can_be_ignored_but_stash_and_swap_always_are() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::Privacy);
+    s.press("Ignored apps");
+    let names: Vec<&str> = s.words().into_iter().filter(|word| ["Stash", "Swap", "Clips", "Browser", "Studio", "Mail", "Always"].contains(word)).collect();
+    // "Clips" is only the name over the sidebar.
+    assert_eq!(names, ["Clips", "Stash", "Always", "Swap", "Always", "Browser", "Studio", "Mail"]);
+    s.press("Stash");
+    s.press("Swap");
+    assert!(s.app.prefs.ignore.is_empty());
+    s.press("Studio");
+    assert!(s.app.engine.rules.lock().unwrap().ignore.contains("studio.exe") && saved(&s).ignores(&demo::source("Studio")));
+    s.press("Studio");
+    assert!(s.app.engine.rules.lock().unwrap().ignore.is_empty() && saved(&s).ignore.is_empty());
+}
+
+#[test]
+fn clearing_from_the_settings_asks_too() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::History);
+    s.press("Clear history");
+    let sure = |s: &mut Screen| {
+        s.click(s.texts.iter().find(|(text, _)| text == "Clear").unwrap().1.center());
+        s.wait(0.5);
+    };
+    // What's behind the question can't be pressed.
+    s.press("Pinned on top");
+    assert!(!s.app.prefs.pinned_top);
+    sure(&mut s);
+    assert!(s.clips().len() == 1 && s.has("1 copy"));
+    s.press("Clear history");
+    s.press("Pinned ones too");
+    sure(&mut s);
+    assert!(s.clips().is_empty() && s.has("No copies yet") && s.has("Copy something"));
+}
+
+#[test]
+fn what_it_takes_is_said_in_few_letters() {
+    for (bytes, says) in [(0, "Copy something"), (900, "Under 1 KB"), (20_480, "20 KB"), (2_600_000, "2.5 MB"), (200 << 20, "200 MB")] {
+        assert_eq!(settings::size_for_tests(bytes), says);
+    }
+}
+
+#[test]
+fn starting_with_windows_is_off_until_asked_for() {
+    let mut s = Screen::full(1.0);
+    s.open(true);
+    assert!(!s.app.along);
+    s.press("Start with Windows");
+    assert!(s.app.along);
+    s.app.start = |_| Err("no".into());
+    s.press("Start with Windows");
+    assert!(s.app.along && s.has("Windows refused that"));
+}
+
+#[test]
+fn a_damaged_history_says_so_and_goes_back() {
+    let spoil = |copy: bool| {
+        move |folder: &std::path::Path| {
+            Keeper::open(folder, Box::new(Open)).map_err(|(why, _)| why).unwrap().add(New::Text("From before".into()), demo::source("Notes"), NOW).unwrap();
+            std::fs::write(clips::vault::file(folder), "nonsense").unwrap();
+            if copy {
+                std::fs::write(clips::vault::latest(folder), "nonsense").unwrap();
+            }
+        }
+    };
+    let mut s = Screen::start(1.0, spoil(false));
+    assert!(s.has("The history is damaged"));
+    s.press("Go back to last save");
+    assert!(s.has("From before"), "{:?}", s.words());
+    let mut s = Screen::start(1.0, spoil(true));
+    assert!(!s.has("Go back"));
+    s.press("Start new");
+    assert!(s.has("Nothing copied yet"));
+    assert_eq!(std::fs::read_dir(clips::vault::aside(&s.folder)).unwrap().count(), 1);
+}
+
+#[test]
+fn trouble_is_said_once() {
+    let mut s = Screen::full(1.0);
+    s.board.0.lock().unwrap().busy = true;
+    s.click(row(0, 100.0));
+    s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    s.open(false);
+    assert!(s.has("Another app is using"));
+    s.press("OK");
+    assert!(!s.has("Another app is using"));
+}
+
+#[test]
+fn words_stay_inside_and_never_cross() {
+    let mut s = Screen::full(1.0);
+    s.app.keep(|keeper| {
+        keeper.add(New::Text("W".repeat(900)), demo::source("Notes"), NOW).unwrap();
+        keeper.add(New::Text(format!("https://{}.example/{}", "w".repeat(60), "x".repeat(300))), demo::source("Notes"), NOW).unwrap();
+        keeper.add(New::Text("\n\n\t  多行 العربية\r\nsecond".into()), demo::source("A program with a name that goes on and on and on"), NOW).unwrap();
+        keeper.add(New::Files(vec!["C:\\".to_owned() + &"long ".repeat(40)]), demo::source("Files"), NOW).unwrap();
+    });
+    s.app.note = Some("Something went wrong with a name that goes on and on and on".into());
+    s.app.prefs.advanced = true;
+    for page in [Page::History, Page::Menu, Page::Clear] {
+        s.open(page != Page::History);
+        s.app.page = page;
+        s.point(row(1, 60.0));
+        let sheet = Rect::from_min_size(Pos2::ZERO, s.size()).shrink(ROOM + 8.0);
+        for (i, (text, rect)) in s.texts.iter().enumerate() {
+            assert!(sheet.expand(0.5).contains_rect(*rect), "{text} sticks out in {page:?}: {rect:?}");
+            assert!(s.texts[i + 1..].iter().all(|(_, other)| !other.shrink(1.0).intersects(*rect)), "{text} runs into something in {page:?}");
+        }
+        let window = Rect::from_min_size(Pos2::ZERO, s.size());
+        assert!(window.expand(1.0).contains_rect(s.ink), "{:?} is cut off by {window:?}", s.ink);
+    }
+}
+
+#[test]
+fn nothing_moves_once_it_has_arrived() {
+    let mut s = Screen::full(1.0);
+    for page in [Page::History, Page::Menu, Page::Clear] {
+        s.open(page != Page::History);
+        s.app.page = page;
+        // The search box has a cursor that blinks, so it's the pages without one that have to be quite still.
+        s.wait(1.0);
+        let least = if page == Page::History { 0.2 } else { 3600.0 };
+        assert!(s.delay > Duration::from_secs_f32(least), "it wants another frame in {:?} on {page:?}", s.delay);
+    }
+}
+
+#[test]
+fn nothing_copied_is_left_in_view_once_it_is_closed() {
+    let mut s = Screen::full(1.0);
+    s.write("light");
+    s.tell.send(Event::Locked).unwrap();
+    let ctx = s.ctx.clone();
+    s.app.take_events(&ctx);
+    assert!(s.app.shown.is_empty() && s.app.textures.is_empty() && s.app.search.is_empty());
+}
+
+#[test]
+fn what_is_new_shows_up_while_it_is_open() {
+    let mut s = Screen::full(1.0);
+    s.app.keep(|keeper| keeper.add(New::Text("Brand new".into()), demo::source("Notes"), NOW)).unwrap().unwrap();
+    s.wait(0.1);
+    assert_eq!(s.words()[6], "Brand new");
+}
+
+#[test]
+fn eight_rows_of_text_fit_exactly() {
+    let mut s = Screen::empty(1.0);
+    s.app.keep(|keeper| (0..12).for_each(|at| drop(keeper.add(New::Text(format!("Line {at}")), demo::source("Notes"), NOW).unwrap())));
+    s.open(false);
+    assert_eq!(s.app.high, 8.0 * 38.0);
+}
+
+/// Every page of the settings, and every question.
+pub fn all_settings(mut each: impl FnMut(&mut Screen, &str), scale: f32) {
+    for advanced in [false, true] {
+        let mut s = Screen::full(scale);
+        s.app.prefs.advanced = advanced;
+        for section in [Section::General, Section::History, Section::Privacy, Section::About] {
+            s.settings(section);
+            each(&mut s, &format!("{section:?}{}", if advanced { ", advanced" } else { "" }));
+        }
+    }
+    let mut s = Screen::full(scale);
+    s.app.running = || ["Browser", "Studio", "Files", "Paint", "Terminal", "Music", "Photos", "Calendar", "Chat", "A program with a name that goes on and on and on, further than anyone would think it could"].map(demo::source).to_vec();
+    s.settings(Section::Privacy);
+    s.press("Ignored apps");
+    s.press("Studio");
+    each(&mut s, "Ignored apps");
+    for _ in 0..20 {
+        s.point(pos2(500.0, 300.0));
+        s.wheel(-1.0);
+    }
+    s.wait(0.5);
+    each(&mut s, "Ignored apps, the end");
+    s.key(Key::Escape);
+    s.press("1 hour");
+    each(&mut s, "Paused");
+    s.settings(Section::History);
+    s.press("7 days");
+    each(&mut s, "Asked, fewer");
+    s.press("Cancel");
+    s.press("Clear history");
+    each(&mut s, "Asked, clear");
+    s.app.prefs.advanced = true;
+    s.settings(Section::General);
+    s.press("Reset settings");
+    each(&mut s, "Asked, reset");
+    s.press("Cancel");
+    s.app.keys = |_| false;
+    s.press("Open with Windows + V");
+    s.press("Open with Windows + V");
+    each(&mut s, "Keys refused");
+    s.settings(Section::Privacy);
+    s.app.note = Some("Windows wouldn’t do that".into());
+    s.wait(0.2);
+    each(&mut s, "Trouble");
+    let mut s = Screen::empty(scale);
+    s.settings(Section::History);
+    each(&mut s, "Nothing saved");
+}
+
+#[test]
+fn the_settings_stay_inside_and_never_cross() {
+    all_settings(
+        |s, name| {
+            let window = Rect::from_min_size(Pos2::ZERO, settings::SETTINGS);
+            assert!(window.contains_rect(s.ink), "{name}: {:?}", s.ink);
+            let asked = s.app.settings.unwrap().ask.is_some();
+            for (i, (text, rect)) in s.texts.iter().enumerate() {
+                assert!(window.shrink(14.0).contains_rect(*rect), "{text} sticks out in {name}: {rect:?}");
+                // A question lies over what's behind it.
+                assert!(asked || s.texts[i + 1..].iter().all(|(_, other)| !other.shrink(1.0).intersects(*rect)), "{text} runs into something in {name}");
+            }
+            let still = Duration::from_secs(if s.app.prefs.paused { 1 } else { 3600 });
+            assert!(s.delay >= still, "{name} wants another frame in {:?}", s.delay);
+        },
+        1.0,
+    );
+}
+
+// ------------------------------------------------------------ how things move
+
+/// How see-through the popup's own sheet is, and where its top is. Nothing if nothing's drawn.
+fn sheet(s: &Screen) -> Option<(f32, f32)> {
+    s.paper.shapes.iter().find_map(|shape| match &shape.shape {
+        Shape::Rect(rect) if rect.stroke.width > 0.0 && rect.rect.width() > 250.0 => Some((f32::from(rect.fill.a()) / 255.0, rect.rect.top())),
+        _ => None,
+    })
+}
+
+fn y(s: &Screen, words: &str) -> f32 {
+    s.at(words).y
+}
+
+/// Never further in one picture than this, and always the same way.
+fn smooth(all: &[f32], most: f32) {
+    for two in all.windows(2) {
+        assert!((two[1] - two[0]).abs() <= most, "it jumps: {all:?}");
+    }
+    let ways: Vec<bool> = all.windows(2).filter(|two| (two[1] - two[0]).abs() > 0.01).map(|two| two[1] > two[0]).collect();
+    assert!(ways.windows(2).all(|two| two[0] == two[1]), "it turns round: {all:?}");
+}
+
+#[test]
+fn it_rises_from_the_bar_and_goes_faster_than_it_came() {
+    let mut s = Screen::full(1.0);
+    s.tell.send(Event::Opened { menu: false, again: false }).unwrap();
+    s.frame(Vec::new());
+    assert_eq!(sheet(&s).map(|at| at.0), None.or(sheet(&s).map(|_| 0.0)), "it was seen too early");
+    s.tell.send(Event::Shown).unwrap();
+    let mut all = Vec::new();
+    for _ in 0..20 {
+        s.frame(Vec::new());
+        all.push(sheet(&s).unwrap_or((0.0, ROOM + 8.0)));
+    }
+    let (there, top): (Vec<f32>, Vec<f32>) = all.iter().copied().unzip();
+    assert!(there[0] < 0.05 && (0.3..0.7).contains(&there[7]) && *there.last().unwrap() == 1.0, "{there:?}");
+    assert!(top[0] >= ROOM + 7.0 && *top.last().unwrap() == ROOM);
+    smooth(&there, 0.15);
+    smooth(&top, 2.0);
+    let comes = there.iter().filter(|there| **there < 1.0).count();
+    // Escape.
+    s.frame(vec![E::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    let mut goes = 0;
+    while s.app.leaving {
+        s.frame(Vec::new());
+        goes += 1;
+        assert!(goes < 30);
+    }
+    assert!((4..=comes * 2 / 3).contains(&goes), "{comes} pictures to come and {goes} to go");
+    assert!(s.away() && s.app.textures.is_empty(), "something is left of it");
+}
+
+#[test]
+fn opened_again_while_it_goes_it_turns_round() {
+    let mut s = Screen::full(1.0);
+    s.tell.send(Event::Closed).unwrap();
+    for _ in 0..4 {
+        s.frame(Vec::new());
+    }
+    let before = sheet(&s).unwrap().0;
+    assert!((0.1..0.9).contains(&before), "{before}");
+    s.tell.send(Event::Opened { menu: false, again: true }).unwrap();
+    let mut all = vec![before];
+    for _ in 0..16 {
+        s.frame(Vec::new());
+        all.push(sheet(&s).unwrap().0);
+    }
+    // What's drawn first is where it had got to by then.
+    assert!((all[1] - all[0]).abs() < 0.24, "{all:?}");
+    smooth(&all[1..], 0.15);
+    assert_eq!(all.last(), Some(&1.0));
+    assert!(!s.app.leaving && s.has(FIRST_LINE));
+}
+
+#[test]
+fn on_its_way_out_it_hears_nothing() {
+    let mut s = Screen::full(1.0);
+    s.tell.send(Event::Closed).unwrap();
+    s.frame(Vec::new());
+    s.frame(vec![E::Text("abc".into()), E::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    assert!(s.app.leaving && s.app.search.is_empty());
+    s.click(row(1, 100.0));
+    s.wait(0.3);
+    assert!(s.away() && s.board.0.lock().unwrap().all.is_empty(), "it was still pressed");
+}
+
+#[test]
+fn a_picked_copy_is_passed_on_before_the_popup_is_gone() {
+    let mut s = Screen::full(1.0);
+    s.click(row(1, 100.0));
+    assert_eq!(s.put(), "https://example.com/tickets/spring-concert");
+    assert!(s.app.leaving && s.app.picked.is_some(), "it waited for the popup to go");
+    // Locking the PC doesn't wait either.
+    s.tell.send(Event::Locked).unwrap();
+    s.app.take_events(&s.ctx.clone());
+    assert!(s.away() && !s.app.leaving);
+}
+
+#[test]
+fn a_new_copy_slides_in_and_the_others_move_down() {
+    let mut s = Screen::full(1.0);
+    let old = y(&s, FIRST_LINE);
+    let add = |s: &Screen, words: &str| s.app.keep(|keeper| keeper.add(New::Text(words.into()), demo::source("Notes"), NOW).map(drop)).unwrap().unwrap();
+    add(&s, "Something new");
+    let mut all = Vec::new();
+    for _ in 0..18 {
+        s.frame(Vec::new());
+        all.push(y(&s, FIRST_LINE));
+    }
+    assert_eq!((all[0], *all.last().unwrap()), (old, old + OPTION), "{all:?}");
+    assert!((old + 10.0..old + 28.0).contains(&all[7]), "{all:?}");
+    smooth(&all, 6.0);
+    assert_eq!(y(&s, "Something new"), old);
+    // Another one while the first is on its way.
+    add(&s, "And another");
+    let mut all = vec![y(&s, FIRST_LINE)];
+    for at in 0..26 {
+        if at == 6 {
+            add(&s, "And one more");
+        }
+        s.frame(Vec::new());
+        all.push(y(&s, FIRST_LINE));
+    }
+    smooth(&all, 9.0);
+    assert_eq!(*all.last().unwrap(), old + 3.0 * OPTION);
+    assert!(s.app.shift.gone_for_tests() == 0 && s.delay > Duration::from_millis(100), "it goes on drawing");
+}
+
+#[test]
+fn deleting_closes_the_gap() {
+    let mut s = Screen::full(1.0);
+    let (gone, next) = (y(&s, FIRST_LINE), y(&s, "example.com/tickets"));
+    s.key(Key::ArrowDown);
+    s.frame(vec![E::Key { key: Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    let mut all = Vec::new();
+    for at in 0..18 {
+        all.push(y(&s, "example.com/tickets"));
+        assert!(at > 3 || s.has(FIRST_LINE), "it's gone at once");
+        s.frame(Vec::new());
+    }
+    assert!((all[0] - next).abs() < 3.0, "{all:?}");
+    assert_eq!(*all.last().unwrap(), gone);
+    smooth(&all, 6.0);
+    assert!(!s.has(FIRST_LINE));
+}
+
+#[test]
+fn choosing_a_kind_fades_one_list_into_the_other() {
+    let mut s = Screen::full(1.0);
+    s.click(s.at("Links"));
+    let place = y(&s, "example.com/tickets");
+    let mut both = 0;
+    for _ in 0..12 {
+        s.frame(Vec::new());
+        both += usize::from(s.has(FIRST_LINE) && s.has("maps.example"));
+        assert_eq!(s.at("maps.example").x, s.at("example.com/tickets").x + s.at("maps.example").x - s.at("example.com/tickets").x);
+    }
+    assert!(both > 0 && !s.has(FIRST_LINE), "{both}");
+    assert!(y(&s, "example.com/tickets") < place, "it's the first one now");
+    // From one to the next without waiting.
+    for kind in ["Text", "Images", "Files", "All", "Links", "All"] {
+        s.click(s.at(kind));
+        s.frame(Vec::new());
+    }
+    s.wait(0.5);
+    assert_eq!(s.app.shown.len(), 15);
+    assert!(s.app.shift.gone_for_tests() == 0 && s.delay > Duration::from_millis(100));
+}
+
+#[test]
+fn a_pin_pops_and_a_repeat_goes_to_the_top() {
+    let mut s = Screen::full(1.0);
+    s.click(row(2, 279.0));
+    s.wait(0.05);
+    assert!(s.delay < Duration::from_millis(50), "nothing pops");
+    s.wait(0.6);
+    // What's copied again fades out below and in on top, so it isn't written over the others on the way.
+    let first = y(&s, FIRST_LINE);
+    s.app.keep(|keeper| keeper.add(New::Text("Milk, eggs, sourdough, two lemons".into()), demo::source("Notes"), NOW + 1).map(drop)).unwrap().unwrap();
+    let mut others = Vec::new();
+    for _ in 0..18 {
+        s.frame(Vec::new());
+        others.push(y(&s, FIRST_LINE));
+        for (text, rect) in s.texts.iter().filter(|(text, _)| text.starts_with("Milk")) {
+            assert!(rect.center().y < first + 2.0 || rect.center().y > first + 1.5 * OPTION, "{text} runs over the others at {rect:?}");
+        }
+    }
+    smooth(&others, 6.0);
+    assert_eq!((y(&s, "Milk"), y(&s, FIRST_LINE)), (first, first + OPTION));
+}
+
+#[test]
+fn a_switch_turned_back_half_way_does_not_jump() {
+    let ctx = egui::Context::default();
+    let id = Id::unique("made up");
+    let mut all = Vec::new();
+    for at in 0..40 {
+        let input = RawInput { time: Some(f64::from(at) / 60.0), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| all.push(motion::turn(ui.ctx(), id, (3..7).contains(&at) || at > 20, motion::QUICK)));
+        out.textures_delta.clear();
+    }
+    assert!(all[..4].iter().all(|at| *at == 0.0) && all[39] == 1.0, "{all:?}");
+    assert!(all[7] > 0.6 && all[20] == 0.0, "{all:?}");
+    assert!((all[8] - all[7]).abs() < 0.35, "{all:?}");
+}
+
+#[test]
+fn with_animations_off_in_windows_everything_is_there_at_once() {
+    let mut s = Screen::full(1.0);
+    motion::settle(true);
+    let first = y(&s, FIRST_LINE);
+    s.app.keep(|keeper| keeper.add(New::Text("Something new".into()), demo::source("Notes"), NOW).map(drop)).unwrap().unwrap();
+    s.frame(Vec::new());
+    assert_eq!((y(&s, "Something new"), y(&s, FIRST_LINE)), (first, first + OPTION));
+    s.click(s.at("Links"));
+    s.frame(Vec::new());
+    assert!(!s.has(FIRST_LINE));
+    s.tell.send(Event::Closed).unwrap();
+    s.frame(Vec::new());
+    assert!(s.away() && !s.app.leaving);
+    motion::settle(false);
+}
+
+#[test]
+fn the_parts_of_the_settings_open_and_close_smoothly() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::General);
+    let before = y(&s, "Start with Windows");
+    for (from, to, there) in [(before, before + 92.0, true), (before + 92.0, before, false)] {
+        s.click(s.at("Sounds"));
+        let mut all = vec![from];
+        for _ in 0..18 {
+            all.push(y(&s, "Start with Windows"));
+            s.frame(Vec::new());
+        }
+        assert_eq!((*all.last().unwrap(), s.has("Volume")), (to, there), "{all:?}");
+        smooth(&all, 12.0);
+    }
+    assert!(s.delay > Duration::from_secs(3600));
+    s.click(s.at("Privacy"));
+    s.wait(0.05);
+    let first = s.at("Encrypted").y;
+    s.wait(0.4);
+    assert!((1.0..=8.0).contains(&(first - s.at("Encrypted").y)), "the page doesn't come up");
+}
+
+// ------------------------------------------------------------ what can be heard
+
+#[test]
+fn sounds_have_a_volume_and_can_be_tried() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::General);
+    s.press("Sounds");
+    let before = SOUNDS.get();
+    // Along the line and let go.
+    let line = s.at("Volume").y;
+    let button = |pressed, x| vec![E::PointerMoved(pos2(x, line)), E::PointerButton { pos: pos2(x, line), button: PointerButton::Primary, pressed, modifiers: Default::default() }];
+    s.frame(button(true, 700.0));
+    s.frame(vec![E::PointerMoved(pos2(740.0, line))]);
+    let half = s.app.prefs.volume;
+    s.frame(vec![E::PointerMoved(pos2(850.0, line))]);
+    assert!((1..100).contains(&half) && s.app.prefs.volume == 100, "{half}");
+    assert_eq!(SOUNDS.get(), before, "it's heard once it's let go");
+    s.frame(button(false, 850.0));
+    s.wait(0.2);
+    assert_eq!((SOUNDS.get(), saved(&s).volume), (before + 1, 100));
+    s.click(pos2(808.0, line));
+    assert_eq!(SOUNDS.get(), before + 2, "the button plays nothing");
+    // All the way down is as good as off.
+    s.click(pos2(600.0, line));
+    s.click(pos2(808.0, line));
+    assert_eq!((SOUNDS.get(), saved(&s).volume), (before + 2, 0));
+}
+
+#[test]
+fn a_new_copy_is_only_heard_if_that_is_wanted_too() {
+    let mut s = Screen::full(1.0);
+    let hear = |s: &mut Screen| {
+        let before = SOUNDS.get();
+        let raw = clips::board::Raw::Text(format!("Copy {before} {}", s.app.heard));
+        s.app.engine.ask(Job::New(clips::board::Taken { raw, source: demo::source("Notes") }));
+        s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+        s.app.hear_new();
+        s.app.hear_new();
+        SOUNDS.get() - before
+    };
+    assert_eq!(hear(&mut s), 0);
+    s.app.prefs.sound_new = true;
+    assert_eq!(hear(&mut s), 0, "sounds are off altogether");
+    (s.app.prefs.sounds, s.app.prefs.sound_new) = (true, false);
+    assert_eq!(hear(&mut s), 0);
+    s.app.prefs.sound_new = true;
+    assert_eq!(hear(&mut s), 1);
+    s.app.prefs.volume = 0;
+    assert_eq!(hear(&mut s), 0);
+}
+
+#[test]
+fn everything_is_silent_until_sounds_are_on() {
+    for on in [false, true] {
+        let mut s = Screen::full(1.0);
+        s.app.prefs.sounds = on;
+        let before = SOUNDS.get();
+        s.open(false);
+        s.click(row(2, 279.0));
+        s.key(Key::ArrowDown);
+        s.key(Key::Delete);
+        s.click(row(1, 100.0));
+        s.wait(0.3);
+        assert_eq!(SOUNDS.get() - before, if on { 4 } else { 0 }, "open, pin, delete, pick");
+    }
+}
+
+// ------------------------------------------------------------ the copy for filming
+
+#[test]
+fn the_filming_copy_reaches_nothing_real() {
+    let mut s = Screen::full(1.0);
+    s.app.pretend();
+    let ctx = s.ctx.clone();
+    assert!((s.app.start)(true).is_err() && !(s.app.starts)());
+    assert!((s.app.running)().iter().all(|program| program.path.starts_with("C:\\Made up")));
+    for _ in 0..2 {
+        s.app.asked(&ctx, demo::ask::NEW);
+        s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+        s.app.hear_new();
+        s.wait(0.5);
+    }
+    assert!(s.has("example.com/harbour-walks") && s.has("Table for four"), "{:?}", s.words());
+    s.app.asked(&ctx, demo::ask::SETTINGS);
+    s.wait(0.5);
+    assert!(s.has("General"));
+    let args = |all: &[&str]| demo::asked(all.iter().map(|arg| (*arg).to_owned()));
+    assert_eq!((args(&["x", "--new"]), args(&["x", "--settings"]), args(&["x"]), args(&["--new"])), (Some(1), Some(2), None, None));
+}
+
+#[test]
+fn a_copy_brings_a_lost_icon_back_but_not_every_copy() {
+    thread_local! { static CHECKED: Cell<usize> = const { Cell::new(0) }; }
+    let mut s = Screen::full(1.0);
+    s.app.check = || CHECKED.set(CHECKED.get() + 1);
+    s.app.checked = None;
+    s.app.hear_new();
+    assert_eq!(CHECKED.get(), 0, "nothing was copied");
+    let copy = |s: &mut Screen, words: &str| {
+        s.app.engine.ask(Job::New(clips::board::Taken { raw: clips::board::Raw::Text(words.into()), source: demo::source("Notes") }));
+        s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+        s.app.hear_new();
+        CHECKED.get()
+    };
+    assert_eq!((copy(&mut s, "One"), copy(&mut s, "Two"), copy(&mut s, "Three")), (1, 1, 1));
+    s.app.checked = Instant::now().checked_sub(Duration::from_secs(61));
+    assert_eq!(copy(&mut s, "Four"), 2);
+}

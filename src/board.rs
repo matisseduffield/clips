@@ -1,0 +1,316 @@
+//! The clipboard as this program sees it, and the rules for which copies it leaves alone. The real one is in `win`. The one in here
+//! is made up, for tests and the demo.
+
+use crate::clip::Source;
+use std::{collections::HashSet, sync::{Arc, Mutex}};
+use zeroize::Zeroizing;
+
+/// More of these than this is left alone.
+pub const MOST_TEXT: usize = 1024 * 1024;
+pub const MOST_FILES: usize = 1000;
+/// As it lies on the clipboard, four bytes a dot.
+pub const MOST_PICTURE: usize = 200 * 1024 * 1024;
+
+/// Programs that hold passwords. Nothing from them is ever kept, and no setting changes that.
+pub const NEVER: [(&str, &str); 2] = [("stash.exe", "Stash"), ("swap.exe", "Swap")];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    Text,
+    Files,
+    Png,
+    Dib,
+    DibV5,
+    /// "Leave this out of what programs that watch the clipboard do."
+    NoMonitor,
+    /// The same, from before Windows had a word for it.
+    NoViewer,
+    /// Four bytes: nought says to keep it out of any history.
+    MayKeep,
+    /// Put there by this program.
+    Ours,
+    Other(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Who {
+    Nobody,
+    App(Source),
+    /// There is someone, but Windows won't say who.
+    Unknown,
+}
+
+pub enum Read {
+    Bytes(Zeroizing<Vec<u8>>),
+    TooBig,
+    Gone,
+}
+
+/// The clipboard, held so that nobody can change it meanwhile.
+pub trait Held {
+    /// In the order they were put there. None if they couldn't all be listed.
+    fn formats(&mut self) -> Option<Vec<Format>>;
+    fn owner(&mut self) -> Who;
+    fn read(&mut self, format: Format, most: usize) -> Read;
+    /// Replaces everything that's there.
+    fn put(&mut self, all: &[(Format, &[u8])]) -> bool;
+}
+
+pub trait Board: Send {
+    /// None if another program is using it.
+    fn hold(&mut self) -> Option<Box<dyn Held + '_>>;
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Raw {
+    Text(String),
+    Files(Vec<String>),
+    /// A whole PNG file.
+    Png(Zeroizing<Vec<u8>>),
+    Dib(Zeroizing<Vec<u8>>),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Taken {
+    pub raw: Raw,
+    pub source: Source,
+}
+
+/// Why a copy was left alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// It says itself that it's not for a history.
+    Private,
+    /// From a program that's ignored.
+    Ignored,
+    /// Something about it couldn't be found out, so it may be private.
+    Unsure,
+    Ours,
+    Busy,
+    TooBig,
+    /// Nothing there, or nothing of a kind that's kept.
+    Nothing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rules {
+    /// Files' names in small letters, besides those in `NEVER`.
+    pub ignore: HashSet<String>,
+    pub text: bool,
+    pub links: bool,
+    pub pictures: bool,
+    pub files: bool,
+    pub paused: bool,
+    /// When a pause ends by itself, in seconds.
+    pub until: Option<u64>,
+    /// Text is kept without the spaces and empty lines around it.
+    pub trim: bool,
+    /// A saved picture may be this many bytes.
+    pub most_picture: usize,
+    /// For how many milliseconds copies are left alone after a secret keeper was in front.
+    pub after: u64,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self { ignore: HashSet::new(), text: true, links: true, pictures: true, files: true, paused: false, until: None, trim: false, most_picture: 40 << 20, after: LATELY }
+    }
+}
+
+impl Rules {
+    /// As they are at this time, in seconds: a pause may be over.
+    pub fn at(mut self, now: u64) -> Self {
+        self.paused &= self.until.is_none_or(|until| now < until);
+        self
+    }
+
+    /// The secret keepers also go by the name in their file's details, in case the file was called something else.
+    fn ignores(&self, source: &Source) -> bool {
+        let exe = source.exe();
+        self.ignore.contains(&exe) || NEVER.iter().any(|(file, name)| exe == *file || source.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Whether this is one of those whose copies are never kept.
+fn secret(who: &Who) -> bool {
+    matches!(who, Who::App(source) if NEVER.iter().any(|(file, name)| source.exe() == *file || source.name.eq_ignore_ascii_case(name)))
+}
+
+/// Who was in front, and since when. Only what may still matter is kept.
+#[derive(Default)]
+pub struct Fronts(Vec<(Who, u64)>);
+
+/// Someone who was in front this many milliseconds ago may still be who copied it: a popup closes as soon as it has.
+pub const LATELY: u64 = 2000;
+/// For those with secrets it can be set to more than that, up to this. Never to less.
+pub const LONGEST: u64 = 30_000;
+
+impl Fronts {
+    pub fn came(&mut self, who: Who, now: u64) {
+        self.0.push((who, now));
+        self.forget(now);
+    }
+
+    /// Everyone who has been in front lately, the last of them last. Those with secrets count for `after` milliseconds.
+    pub fn lately(&mut self, now: u64, after: u64) -> Vec<Who> {
+        self.forget(now);
+        let left = |at: usize| self.0.get(at + 1).map(|next| next.1);
+        let counts = |at: usize, who: &Who| left(at).is_none_or(|left| left + if secret(who) { after.max(LATELY) } else { LATELY } >= now);
+        self.0.iter().enumerate().filter(|(at, (who, _))| counts(*at, who)).map(|(_, (who, _))| who.clone()).collect()
+    }
+
+    /// One goes when the next has been there for long enough.
+    fn forget(&mut self, now: u64) {
+        while self.0.len() > 1 && self.0[1].1 + LONGEST < now {
+            self.0.remove(0);
+        }
+    }
+}
+
+/// Looks at who and what first. The copy itself is only read once it's sure that it may be. `lately` is who has been in front, and
+/// the last of them is there now. `me` is this program's own file.
+pub fn take(board: &mut dyn Board, rules: &Rules, lately: &[Who], me: &str) -> Result<Taken, Skip> {
+    if rules.paused {
+        return Err(Skip::Ignored);
+    }
+    let mut held = board.hold().ok_or(Skip::Busy)?;
+    let formats = held.formats().ok_or(Skip::Unsure)?;
+    if formats.is_empty() {
+        return Err(Skip::Nothing);
+    }
+    if formats.contains(&Format::Ours) {
+        return Err(Skip::Ours);
+    }
+    if formats.iter().any(|format| matches!(format, Format::NoMonitor | Format::NoViewer)) {
+        return Err(Skip::Private);
+    }
+    if formats.contains(&Format::MayKeep) {
+        let Read::Bytes(bytes) = held.read(Format::MayKeep, 64) else { return Err(Skip::Unsure) };
+        let number = bytes.first_chunk().map(|four| u32::from_le_bytes(*four)).ok_or(Skip::Unsure)?;
+        if number == 0 {
+            return Err(Skip::Private);
+        }
+    }
+    let owner = held.owner();
+    let front = lately.last().ok_or(Skip::Unsure)?;
+    // Programs may copy without saying who they are, which Stash does with names, so whoever was in front always counts too.
+    if *front == Who::Nobody || owner == Who::Unknown || lately.contains(&Who::Unknown) {
+        return Err(Skip::Unsure);
+    }
+    for who in lately.iter().chain([&owner]) {
+        if let Who::App(source) = who
+            && rules.ignores(source)
+        {
+            return Err(Skip::Ignored);
+        }
+    }
+    let source = match (&owner, front) {
+        (Who::App(source), _) | (_, Who::App(source)) => source.clone(),
+        _ => return Err(Skip::Unsure),
+    };
+    if source.exe() == me {
+        return Err(Skip::Ours);
+    }
+    let raw = read(&mut *held, &formats, rules)?;
+    Ok(Taken { raw, source })
+}
+
+/// Files before text before pictures: a file's name and a cell's picture are only there for programs that can't do better.
+/// A copy is what it is first: files aren't kept as their names just because files aren't wanted.
+fn read(held: &mut dyn Held, formats: &[Format], rules: &Rules) -> Result<Raw, Skip> {
+    let mut get = |format, most| match held.read(format, most) {
+        Read::Bytes(bytes) => Ok(Some(bytes)),
+        Read::TooBig => Err(Skip::TooBig),
+        Read::Gone => Ok(None),
+    };
+    if formats.contains(&Format::Files)
+        && let Some(bytes) = get(Format::Files, 4 * MOST_TEXT)?
+    {
+        let paths = crate::shapes::files(&bytes);
+        if paths.len() > MOST_FILES {
+            return Err(Skip::TooBig);
+        }
+        if !paths.is_empty() {
+            return if rules.files { Ok(Raw::Files(paths)) } else { Err(Skip::Nothing) };
+        }
+    }
+    if formats.contains(&Format::Text)
+        && let Some(bytes) = get(Format::Text, 2 * MOST_TEXT + 2)?
+    {
+        let text = crate::shapes::text(&bytes);
+        if text.len() > MOST_TEXT {
+            return Err(Skip::TooBig);
+        }
+        if !text.trim().is_empty() {
+            let wanted = if crate::clip::is_link(&text) { rules.links } else { rules.text };
+            let text = if rules.trim { text.trim().to_owned() } else { text };
+            return if wanted { Ok(Raw::Text(text)) } else { Err(Skip::Nothing) };
+        }
+    }
+    if rules.pictures {
+        if formats.contains(&Format::Png)
+            && let Some(bytes) = get(Format::Png, MOST_PICTURE)?
+        {
+            return Ok(Raw::Png(bytes));
+        }
+        // Windows makes one of these from the other. What was really put there comes first.
+        if let Some(format) = formats.iter().find(|format| matches!(format, Format::Dib | Format::DibV5))
+            && let Some(bytes) = get(*format, MOST_PICTURE)?
+        {
+            return Ok(Raw::Dib(bytes));
+        }
+    }
+    Err(Skip::Nothing)
+}
+
+/// A made-up clipboard.
+#[derive(Clone, Default)]
+pub struct Memory(pub Arc<Mutex<Inside>>);
+
+pub struct Inside {
+    pub all: Vec<(Format, Vec<u8>)>,
+    pub owner: Who,
+    pub busy: bool,
+    /// Pretends that Windows couldn't list what's there.
+    pub broken: bool,
+    /// What was read of it, in order.
+    pub read: Vec<Format>,
+}
+
+impl Default for Inside {
+    fn default() -> Self {
+        Self { all: Vec::new(), owner: Who::Nobody, busy: false, broken: false, read: Vec::new() }
+    }
+}
+
+impl Board for Memory {
+    fn hold(&mut self) -> Option<Box<dyn Held + '_>> {
+        let inside = self.0.lock().unwrap();
+        if inside.busy { None } else { Some(Box::new(inside)) }
+    }
+}
+
+impl Held for std::sync::MutexGuard<'_, Inside> {
+    fn formats(&mut self) -> Option<Vec<Format>> {
+        (!self.broken).then(|| self.all.iter().map(|(format, _)| *format).collect())
+    }
+
+    fn owner(&mut self) -> Who {
+        self.owner.clone()
+    }
+
+    fn read(&mut self, format: Format, most: usize) -> Read {
+        self.read.push(format);
+        match self.all.iter().find(|(there, _)| *there == format) {
+            Some((_, bytes)) if bytes.len() > most => Read::TooBig,
+            Some((_, bytes)) => Read::Bytes(Zeroizing::new(bytes.clone())),
+            None => Read::Gone,
+        }
+    }
+
+    fn put(&mut self, all: &[(Format, &[u8])]) -> bool {
+        self.all = all.iter().map(|(format, bytes)| (*format, bytes.to_vec())).collect();
+        self.owner = Who::Nobody;
+        true
+    }
+}

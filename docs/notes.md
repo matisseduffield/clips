@@ -1,0 +1,84 @@
+# Notes on Clips
+
+A searchable history of what's been copied, in a popup above the taskbar. Works offline. Nothing is written in plain text.
+
+## Parts
+
+- `src/win.rs`: the real clipboard, Windows' own lock (DPAPI), and being told when something's copied. The only part tests don't touch.
+- `src/board.rs`: what may be taken. It's decided before any content is read, and whatever can't be checked is skipped.
+- `src/clip.rs`, `src/shapes.rs`: text, links, colours, images and files, and turning clipboard formats into them and back.
+- `src/vault.rs`: the locked files. `src/keeper.rs`: the history and its limits. `src/engine.rs`: the thread that ties them together.
+- `src/keys.rs`: Windows + V, and nothing else. `src/prefs.rs`: what's chosen in the settings.
+- `src/app.rs`, `src/app/`: the popup, and the settings' window in `settings.rs`. `demo.rs` has the made-up copies.
+- `popup/`: the shared parts, copied from Swap. Only the colours and corners in `look.rs` are different.
+
+## What's never kept
+
+Anything marked as private by the program it came from, anything from Stash or Swap (or copied while one of them is in front, or was within the last two seconds, or up to 30 if that's chosen), and anything from an app on the ignore list.
+
+## Limits
+
+500 copies and 30 days unless something else is chosen, 8 MB of text, 256 MB of images. Pinned copies stay. A damaged history is put aside, never written over.
+
+Files are in `%APPDATA%\Clips`: `clips.dat`, `clips latest.dat` (the save before), `pictures`, `set aside`, and `settings.json`.
+
+## Windows + V
+
+Clips first asks for the keys the ordinary way. Windows has them already, so it then sees keys before others do, for as long as the switch is on. Only V is looked at, and whether the Windows key is held. No Windows setting is changed. It can't work while a program that runs as administrator is in front: Windows' own list opens then. Windows + V with Ctrl, Alt or Shift is passed on.
+
+A pick is pasted by pressing Ctrl + V in the window that was in front, if it's in front again. Otherwise it's only copied.
+
+`cargo test --offline --test keys -- --ignored` takes the keys for a moment and gives them back, without pressing anything.
+
+## The icon
+
+A taskbar that replaces Windows' own, such as Smooth, may start after Clips. Then the icon went to the other bar, and nobody sees it. So it's put there again 5, 15, 45 and 120 seconds after the start and after a bar says it's new, and when something is copied, at most once a minute. There's never a second one, and nothing wakes up otherwise. The same as in Charge.
+
+`cargo test --offline --workspace` also runs the tests in `popup/`.
+
+## Where it opens, and when it goes
+
+It stands on the bar, over where its icon was clicked. The screen says where its bar is, not the click: a taskbar such as Smooth can show icons in a window of its own, anywhere on the screen, and up to 0.2.3 the popup then opened there, and again every time after that. With no icon known it opens above the end of the bar. If "Open at" says Mouse, Windows + V opens it at the mouse.
+
+With the focus it goes when that's lost. Windows doesn't always give it the focus, and until it does, it's looked at 33 times a second whether someone clicks beside it or another program comes to the front (`Watch` in `popup/src/platform.rs`). That stops as soon as it has the focus or is closed, so nothing runs while it's closed.
+
+To replace the program without the popup opening, start it with `--minimized`.
+
+## Movement and sounds
+
+`popup/src/motion.rs` has all the curves: 0.14 s for small things, 0.22 s for pages and rows, 0.11 s to close. Everything carries on from where it is when interrupted, and is there at once when Windows' "Animation effects" is off. Picking, pasting and typing never wait for it.
+
+`src/sounds.rs` works the sounds out; there are no files. They're off at first, and so is the one for new copies. To listen to them as files:
+
+    CLIPS_SOUNDS=<folder> cargo test --offline --test keeping sounds_as_files -- --ignored
+
+## Who gets the keyboard back
+
+Closed with Windows + V, Escape or a pick, the popup hands the keyboard back at once, before it fades: to the window that was in front when Windows + V was pressed. If that one is gone, or the popup was opened over the settings or by its icon, it goes to the window used last. After a click elsewhere it stays where the click was. Only the window from which Windows + V was pressed ever gets a paste. The rule is `heir` in `popup/src/platform.rs`.
+
+## Windows + V over Clips itself
+
+The window library asks for keys straight from the keyboard as well. Windows then skips Clips' own listener while a window of Clips is in front, so Windows + V went to Windows, and the release of V got lost. Clips doesn't need those, so `keys_only_once` in `popup/src/platform.rs` gives them back at the start. Over the popup Windows + V closes it, over the settings it opens the history.
+
+## Windows' own taskbar, and others
+
+`popup/src/taskbar.rs` finds out whose bar is in use. With Windows' own the popup stays 8 px from it, also on a small screen, from under the ^ arrow, and with a bar that hides by itself or sits on another edge. White parts of the icon turn dark on a light bar. If the icon is under the ^ arrow, one message says so, once ever (`tip-shown` beside the settings). With another bar, such as Smooth, none of that counts: the popup stands on the bar and the icon stays as it was.
+
+## Building
+
+Rust 1.95 or newer.
+
+    cargo test --offline
+    cargo build --offline --release
+
+A test build does nothing when it's started, so it can't listen to the real clipboard by mistake.
+
+The copy for filming has made-up copies, its own name and files (in "Made-up copies" beside it, or where `CLIPSDEMO_DIR` says), and no way to the real clipboard, the keyboard hook, pasting or the start list. It's decided when it's built, so no argument turns it into the real one, and it doesn't build with both:
+
+    cargo build --offline --release --no-default-features --features demo
+
+`--minimized` starts it hidden, a plain start opens the popup, `--settings` opens the settings, `--new` adds the next made-up copy, `--quit` ends it.
+
+Pictures of every state, without a window:
+
+    CLIPS_PICTURES=<folder> cargo test --offline pictures -- --ignored

@@ -1,0 +1,481 @@
+//! Windows' own clipboard, who copied, being told of copies, and the key that only this user can open.
+
+use crate::{
+    board::{self, Board, Format, Fronts, Held, Read, Rules, Skip, Who},
+    clip::Source,
+    engine::Job,
+    vault::Guard,
+};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ptr,
+    sync::{Arc, Mutex, OnceLock, mpsc::SyncSender},
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, LocalFree, SetLastError, WPARAM},
+    Graphics::{Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, Gdi::*},
+    Security::Cryptography::*,
+    Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::*, SystemInformation::GetTickCount64, Threading::*},
+    UI::{Accessibility::*, WindowsAndMessaging::*},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+// ------------------------------------------------------------ the key
+
+pub struct Dpapi;
+
+/// Goes into the lock along with the key, so that what other programs lock isn't taken for one of these.
+const ENTROPY: &[u8] = b"Clips history, version 1";
+
+fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
+    CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr().cast_mut() }
+}
+
+/// Copies what Windows made, and wipes and gives back its own.
+unsafe fn taken(out: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
+    unsafe {
+        let theirs = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
+        let ours = Zeroizing::new(theirs.to_vec());
+        theirs.zeroize();
+        LocalFree(out.pbData.cast());
+        ours
+    }
+}
+
+impl Guard for Dpapi {
+    fn lock(&self, key: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            if CryptProtectData(&blob(key), ptr::null(), &blob(ENTROPY), ptr::null(), ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) == 0 {
+                return Err(format!("Windows couldn’t lock the key (error {}).", GetLastError()));
+            }
+            Ok(taken(out).to_vec())
+        }
+    }
+
+    fn unlock(&self, locked: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            if CryptUnprotectData(&blob(locked), ptr::null_mut(), &blob(ENTROPY), ptr::null(), ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) == 0 {
+                return Err(format!("Windows couldn’t unlock the key (error {}).", GetLastError()));
+            }
+            Ok(taken(out))
+        }
+    }
+}
+
+// ------------------------------------------------------------ the clipboard
+
+const NAMED: [(&str, Format); 5] = [
+    ("PNG", Format::Png),
+    ("ExcludeClipboardContentFromMonitorProcessing", Format::NoMonitor),
+    ("Clipboard Viewer Ignore", Format::NoViewer),
+    ("CanIncludeInClipboardHistory", Format::MayKeep),
+    ("Clips.PutBack", Format::Ours),
+];
+
+/// Windows' numbers for formats with names. None if it wouldn't give them all: then a private copy couldn't be told from others.
+fn named() -> Option<&'static [(u32, Format)]> {
+    static NUMBERS: OnceLock<Option<Vec<(u32, Format)>>> = OnceLock::new();
+    NUMBERS
+        .get_or_init(|| NAMED.iter().map(|(name, format)| Some((unsafe { RegisterClipboardFormatW(wide(name).as_ptr()) }, *format)).filter(|(number, _)| *number != 0)).collect())
+        .as_deref()
+}
+
+fn number(format: Format) -> Option<u32> {
+    match format {
+        Format::Text => Some(CF_UNICODETEXT.into()),
+        Format::Files => Some(CF_HDROP.into()),
+        Format::Dib => Some(CF_DIB.into()),
+        Format::DibV5 => Some(CF_DIBV5.into()),
+        Format::Other(number) => Some(number),
+        named_one => named()?.iter().find(|(_, format)| *format == named_one).map(|(number, _)| *number),
+    }
+}
+
+pub struct Real;
+
+struct Hold;
+
+impl Board for Real {
+    fn hold(&mut self) -> Option<Box<dyn Held + '_>> {
+        // Another program may be using it for a moment.
+        (0..10).find_map(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            (unsafe { OpenClipboard(ptr::null_mut()) } != 0).then(|| Box::new(Hold) as Box<dyn Held>)
+        })
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        unsafe { CloseClipboard() };
+    }
+}
+
+impl Held for Hold {
+    fn formats(&mut self) -> Option<Vec<Format>> {
+        let named = named()?;
+        let (mut all, mut last) = (Vec::new(), 0);
+        loop {
+            unsafe {
+                SetLastError(0);
+                last = EnumClipboardFormats(last);
+                if last == 0 {
+                    return (GetLastError() == 0).then_some(all);
+                }
+            }
+            all.push(match last as u16 {
+                CF_UNICODETEXT if last < 0xC000 => Format::Text,
+                CF_HDROP if last < 0xC000 => Format::Files,
+                CF_DIB if last < 0xC000 => Format::Dib,
+                CF_DIBV5 if last < 0xC000 => Format::DibV5,
+                _ => named.iter().find(|(number, _)| *number == last).map_or(Format::Other(last), |(_, format)| *format),
+            });
+        }
+    }
+
+    fn owner(&mut self) -> Who {
+        unsafe {
+            SetLastError(0);
+            let owner = GetClipboardOwner();
+            if !owner.is_null() {
+                who(owner)
+            } else if GetLastError() == 0 {
+                Who::Nobody
+            } else {
+                Who::Unknown
+            }
+        }
+    }
+
+    fn read(&mut self, format: Format, most: usize) -> Read {
+        let Some(number) = number(format) else { return Read::Gone };
+        unsafe {
+            let memory = GetClipboardData(number);
+            if memory.is_null() {
+                return Read::Gone;
+            }
+            let size = GlobalSize(memory);
+            if size > most {
+                return Read::TooBig;
+            }
+            let spot = GlobalLock(memory).cast::<u8>();
+            if spot.is_null() || size == 0 {
+                return Read::Gone;
+            }
+            let bytes = Zeroizing::new(std::slice::from_raw_parts(spot, size).to_vec());
+            GlobalUnlock(memory);
+            Read::Bytes(bytes)
+        }
+    }
+
+    fn put(&mut self, all: &[(Format, &[u8])]) -> bool {
+        unsafe { EmptyClipboard() };
+        // The mark that it's from here goes first. Without it nothing else goes on, or it would be taken for something new.
+        let done = all.iter().all(|(format, bytes)| unsafe {
+            let Some(number) = number(*format) else { return false };
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            let spot = GlobalLock(memory);
+            if spot.is_null() {
+                return false;
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), spot.cast(), bytes.len());
+            GlobalUnlock(memory);
+            let taken = !SetClipboardData(number, memory).is_null();
+            if !taken {
+                GlobalFree(memory);
+            }
+            taken
+        });
+        if !done {
+            unsafe { EmptyClipboard() };
+        }
+        done
+    }
+}
+
+// ------------------------------------------------------------ who it was
+
+/// The program a window belongs to. Store apps are all shown by one of Windows' own programs, so then it's whose window is inside.
+fn who(window: HWND) -> Who {
+    let process = |window| {
+        let mut id = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut id) };
+        id
+    };
+    let id = process(window);
+    let Some(source) = program(id) else { return Who::Unknown };
+    if source.exe() != "applicationframehost.exe" {
+        return Who::App(source);
+    }
+    unsafe extern "system" fn look(child: HWND, found: LPARAM) -> i32 {
+        unsafe {
+            let found = &mut *(found as *mut (u32, u32));
+            let mut id = 0;
+            GetWindowThreadProcessId(child, &mut id);
+            if id != 0 && id != found.0 {
+                found.1 = id;
+            }
+            i32::from(found.1 == 0)
+        }
+    }
+    let mut found = (id, 0u32);
+    unsafe { EnumChildWindows(window, Some(look), (&raw mut found) as LPARAM) };
+    // Nothing inside is Windows itself, such as while an app is still starting.
+    if found.1 == 0 { Who::App(source) } else { program(found.1).map_or(Who::Unknown, Who::App) }
+}
+
+/// What a running program is called, and where it is.
+pub fn program(id: u32) -> Option<Source> {
+    if id == 0 {
+        return None;
+    }
+    let mut path = [0u16; 1024];
+    let mut long = path.len() as u32;
+    let asked = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return None;
+        }
+        let asked = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut long);
+        CloseHandle(process);
+        asked
+    };
+    if asked == 0 || long == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&path[..long as usize]);
+    thread_local! {
+        static NAMES: RefCell<HashMap<String, String>> = RefCell::default();
+    }
+    let name = NAMES.with_borrow_mut(|names| names.entry(path.clone()).or_insert_with(|| called(&path)).clone());
+    Some(Source { name, path })
+}
+
+/// What it says in the file's details, or else the file's own name.
+fn called(path: &str) -> String {
+    let own = path.rsplit('\\').next().unwrap_or(path);
+    let own = own.rsplit_once('.').map_or(own, |(name, _)| name).to_owned();
+    let file = wide(path);
+    let said = unsafe {
+        let mut unused = 0;
+        let size = GetFileVersionInfoSizeW(file.as_ptr(), &mut unused);
+        let mut data = vec![0u8; size as usize];
+        if size == 0 || GetFileVersionInfoW(file.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return own;
+        }
+        let ask = |what: &str| {
+            let (mut spot, mut long) = (ptr::null_mut(), 0u32);
+            (VerQueryValueW(data.as_ptr().cast(), wide(what).as_ptr(), &mut spot, &mut long) != 0 && !spot.is_null() && long > 0).then_some((spot, long))
+        };
+        // Which language the details are in: two numbers.
+        ask("\\VarFileInfo\\Translation").filter(|(_, long)| *long >= 4).and_then(|(spot, _)| {
+            let [language, page] = spot.cast::<[u16; 2]>().read_unaligned();
+            let (spot, long) = ask(&format!("\\StringFileInfo\\{language:04x}{page:04x}\\FileDescription"))?;
+            let units = std::slice::from_raw_parts(spot.cast::<u16>(), long as usize);
+            Some(String::from_utf16_lossy(units).trim_end_matches('\0').trim().to_owned())
+        })
+    };
+    said.filter(|name| !name.is_empty() && name.chars().count() <= 60).unwrap_or(own)
+}
+
+/// Everything with a window that can be seen, by name and once each.
+pub fn running() -> Vec<Source> {
+    unsafe extern "system" fn look(window: HWND, all: LPARAM) -> i32 {
+        unsafe {
+            let all = &mut *(all as *mut Vec<Source>);
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
+            // Some have a window that's only there for themselves: it has no title, or belongs to no bar.
+            let shown = IsWindowVisible(window) != 0 && cloaked == 0 && GetWindowTextLengthW(window) > 0 && GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0;
+            if shown
+                && let Who::App(source) = who(window)
+                && !all.iter().any(|there| there.exe() == source.exe())
+            {
+                all.push(source);
+            }
+            1
+        }
+    }
+    let mut all: Vec<Source> = Vec::new();
+    unsafe { EnumWindows(Some(look), (&raw mut all) as LPARAM) };
+    all.sort_by_key(|source| source.name.to_lowercase());
+    all
+}
+
+/// A program's own icon, without the empty edges around it.
+pub fn icon(path: &str) -> Option<image::RgbaImage> {
+    const SIZE: i32 = 64;
+    let mut file = [0u16; 260];
+    if path.encode_utf16().count() >= file.len() {
+        return None;
+    }
+    file.iter_mut().zip(path.encode_utf16()).for_each(|(to, from)| *to = from);
+    unsafe {
+        let mut icon = ptr::null_mut();
+        let found = PrivateExtractIconsW(file.as_ptr(), 0, SIZE, SIZE, &mut icon, ptr::null_mut(), 1, 0);
+        if found == 0 || found == u32::MAX || icon.is_null() {
+            return None;
+        }
+        let mut info: ICONINFO = std::mem::zeroed();
+        let asked = GetIconInfo(icon, &mut info);
+        DestroyIcon(icon);
+        if asked == 0 {
+            return None;
+        }
+        let read = |bitmap: HBITMAP| {
+            let mut dots = vec![0u8; (SIZE * SIZE * 4) as usize];
+            let mut about: BITMAPINFO = std::mem::zeroed();
+            about.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: SIZE, biHeight: -SIZE, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            let screen = GetDC(ptr::null_mut());
+            let lines = GetDIBits(screen, bitmap, 0, SIZE as u32, dots.as_mut_ptr().cast(), &mut about, DIB_RGB_COLORS);
+            ReleaseDC(ptr::null_mut(), screen);
+            (lines == SIZE).then_some(dots)
+        };
+        let (colour, mask) = (read(info.hbmColor), read(info.hbmMask));
+        DeleteObject(info.hbmColor);
+        DeleteObject(info.hbmMask);
+        let mut dots = colour?;
+        // Old icons don't say how solid each dot is, only which are there.
+        if dots.chunks_exact(4).all(|dot| dot[3] == 0) {
+            dots.chunks_exact_mut(4).zip(mask?.chunks_exact(4)).for_each(|(dot, mask)| dot[3] = if mask[0] == 0 { 255 } else { 0 });
+        }
+        dots.chunks_exact_mut(4).for_each(|dot| dot.swap(0, 2));
+        let picture = image::RgbaImage::from_raw(SIZE as u32, SIZE as u32, dots)?;
+        let solid = || picture.enumerate_pixels().filter(|(.., dot)| dot[3] > 20);
+        let (left, right) = (solid().map(|(x, ..)| x).min()?, solid().map(|(x, ..)| x).max()?);
+        let (top, bottom) = (solid().map(|(_, y, _)| y).min()?, solid().map(|(_, y, _)| y).max()?);
+        let (w, h) = (right - left + 1, bottom - top + 1);
+        let size = w.max(h);
+        let mut out = image::RgbaImage::new(size, size);
+        image::imageops::replace(&mut out, &image::imageops::crop_imm(&picture, left, top, w, h).to_image(), i64::from((size - w) / 2), i64::from((size - h) / 2));
+        Some(out)
+    }
+}
+
+// ------------------------------------------------------------ hearing of copies
+
+struct Watch {
+    jobs: SyncSender<Job>,
+    rules: Arc<Mutex<Rules>>,
+    fronts: Fronts,
+    me: String,
+    /// Windows counts every change of the clipboard. This is the last one looked at.
+    seen: u32,
+    tries: u32,
+}
+
+thread_local! {
+    static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+}
+
+const LOOK: usize = 1;
+/// Everyone in front has been heard of by then, and programs that write in several steps are done.
+const SOON: u32 = 40;
+const AGAIN: u32 = 150;
+
+/// Listens from now on, for as long as the program runs. What's on the clipboard already isn't looked at. Windows says when there's
+/// something, so nothing runs in between. False if Windows wouldn't have it: without knowing who's in front, nothing may be kept.
+pub fn watch(jobs: SyncSender<Job>, rules: Arc<Mutex<Rules>>) -> bool {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let me = std::env::current_exe().ok().and_then(|path| Some(path.file_name()?.to_string_lossy().to_lowercase())).unwrap_or_default();
+        let mut fronts = Fronts::default();
+        fronts.came(in_front(), GetTickCount64());
+        WATCH.set(Some(Watch { jobs, rules, fronts, me, seen: GetClipboardSequenceNumber(), tries: 0 }));
+        let class = wide("ClipsListener");
+        let mut kind: WNDCLASSW = std::mem::zeroed();
+        kind.lpfnWndProc = Some(heard);
+        kind.hInstance = GetModuleHandleW(ptr::null());
+        kind.lpszClassName = class.as_ptr();
+        RegisterClassW(&kind);
+        let window = CreateWindowExW(0, class.as_ptr(), ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, ptr::null_mut(), kind.hInstance, ptr::null());
+        let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, ptr::null_mut(), Some(came_to_front), 0, 0, WINEVENT_OUTOFCONTEXT);
+        let works = !window.is_null() && !hook.is_null() && named().is_some() && AddClipboardFormatListener(window) != 0;
+        let _ = send.send(works);
+        if !works {
+            return;
+        }
+        let mut message: MSG = std::mem::zeroed();
+        while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&message);
+        }
+    });
+    receive.recv().unwrap_or(false)
+}
+
+fn in_front() -> Who {
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_null() { Who::Nobody } else { who(window) }
+}
+
+unsafe extern "system" fn came_to_front(_: HWINEVENTHOOK, _: u32, window: HWND, _: i32, _: i32, _: u32, _: u32) {
+    let who = if window.is_null() { Who::Nobody } else { who(window) };
+    WATCH.with_borrow_mut(|watch| {
+        if let Some(watch) = watch {
+            watch.fronts.came(who, unsafe { GetTickCount64() });
+        }
+    });
+}
+
+unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match message {
+        WM_CLIPBOARDUPDATE => {
+            WATCH.with_borrow_mut(|watch| watch.as_mut().map(|watch| watch.tries = 0));
+            unsafe { SetTimer(window, LOOK, SOON, None) };
+        }
+        WM_TIMER if w == LOOK => {
+            unsafe { KillTimer(window, LOOK) };
+            // Taken out meanwhile, as reading may let other messages in.
+            let Some(mut watch) = WATCH.take() else { return 0 };
+            if watch.look() {
+                unsafe { SetTimer(window, LOOK, AGAIN, None) };
+            }
+            WATCH.set(Some(watch));
+        }
+        _ => return unsafe { DefWindowProcW(window, message, w, l) },
+    }
+    0
+}
+
+impl Watch {
+    /// True if it should be tried again in a while.
+    fn look(&mut self) -> bool {
+        let number = unsafe { GetClipboardSequenceNumber() };
+        if number == self.seen {
+            return false;
+        }
+        let rules = self.rules.lock().unwrap().clone().at(crate::engine::now());
+        let mut lately = self.fronts.lately(unsafe { GetTickCount64() }, rules.after);
+        let front = in_front();
+        // For a moment in between two windows there's nobody.
+        if front == Who::Nobody && self.tries < 5 {
+            self.tries += 1;
+            return true;
+        }
+        lately.push(front);
+        match board::take(&mut Real, &rules, &lately, &self.me) {
+            Err(Skip::Busy) if self.tries < 5 => {
+                self.tries += 1;
+                return true;
+            }
+            Ok(taken) => {
+                // If there's no room, something copies faster than anyone could read.
+                let _ = self.jobs.try_send(Job::New(taken));
+            }
+            Err(_) => {}
+        }
+        self.seen = number;
+        false
+    }
+}

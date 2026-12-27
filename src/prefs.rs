@@ -1,0 +1,200 @@
+//! What's chosen in the settings, and where the popup was. Nothing that was copied is in here.
+
+use crate::{board::{LATELY, Rules}, clip::Source, disk, keeper::Limits};
+use serde::{Deserialize, Serialize};
+use std::{io, path::{Path, PathBuf}};
+
+/// Nought is for always.
+pub const DAYS: [u64; 5] = [1, 7, 30, 90, 0];
+pub const COUNTS: [usize; 4] = [100, 500, 1000, 2000];
+/// The largest picture that's saved, in megabytes.
+pub const LARGEST: [usize; 4] = [5, 10, 20, 40];
+/// How long copies are left alone after Stash or Swap, in seconds.
+pub const AFTER: [u64; 4] = [2, 5, 10, 30];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Height {
+    Short,
+    #[default]
+    Normal,
+    Tall,
+}
+
+impl Height {
+    pub const ALL: [Self; 3] = [Self::Short, Self::Normal, Self::Tall];
+
+    /// Rows in view.
+    pub fn rows(self) -> f32 {
+        match self {
+            Self::Short => 5.0,
+            Self::Normal => 8.0,
+            Self::Tall => 12.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prefs {
+    pub days: u64,
+    pub count: usize,
+    pub text: bool,
+    pub links: bool,
+    pub pictures: bool,
+    pub files: bool,
+    pub pinned_top: bool,
+    /// Programs whose copies aren't kept.
+    pub ignore: Vec<Source>,
+    pub paused: bool,
+    /// When that ends by itself.
+    pub until: Option<u64>,
+    /// All but what's pinned goes when the program ends.
+    pub clear_after: bool,
+    /// From screenshots and recordings.
+    pub hidden: bool,
+    /// Windows and V.
+    pub keys: bool,
+    /// What's picked goes straight into the program that was in front.
+    pub paste: bool,
+    /// Those keys open it where the mouse is.
+    pub at_mouse: bool,
+    pub height: Height,
+    pub sounds: bool,
+    /// Up to 100.
+    pub volume: u8,
+    /// One for every new copy too, if there are sounds at all.
+    pub sound_new: bool,
+    pub largest: usize,
+    pub after: u64,
+    pub to_top: bool,
+    pub trim: bool,
+    pub advanced: bool,
+    pub anchor: Option<(i32, i32)>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            days: 30,
+            count: 500,
+            text: true,
+            links: true,
+            pictures: true,
+            files: true,
+            pinned_top: false,
+            ignore: Vec::new(),
+            paused: false,
+            until: None,
+            clear_after: false,
+            hidden: false,
+            keys: true,
+            paste: true,
+            at_mouse: false,
+            height: Height::Normal,
+            sounds: false,
+            volume: 60,
+            sound_new: false,
+            largest: 40,
+            after: 2,
+            to_top: true,
+            trim: false,
+            advanced: false,
+            anchor: None,
+        }
+    }
+}
+
+fn file(folder: &Path) -> PathBuf {
+    folder.join("settings.json")
+}
+
+impl Prefs {
+    /// What a later version wrote and this one can't read is left out. But if it can't be told which programs to ignore, it starts
+    /// paused, as that may be the one thing that mattered.
+    pub fn load(folder: &Path) -> Self {
+        let lost = Self { paused: true, ..Self::default() };
+        let bytes = match disk::patiently(|| std::fs::read(file(folder))) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return lost,
+        };
+        let Ok(serde_json::Value::Object(all)) = serde_json::from_slice(&bytes) else {
+            let _ = std::fs::rename(file(folder), folder.join("settings damaged.json"));
+            return lost;
+        };
+        fn read<T: serde::de::DeserializeOwned>(all: &serde_json::Map<String, serde_json::Value>, name: &str) -> Option<T> {
+            serde_json::from_value(all.get(name)?.clone()).ok()
+        }
+        let usual = Self::default();
+        let switch = |name: &str, usual: bool| read(&all, name).unwrap_or(usual);
+        let ignore: Option<Vec<Source>> = read(&all, "ignore");
+        // Versions before 0.2 had other numbers. The next one up, so that nothing has to go.
+        let count = read(&all, "count").map_or(usual.count, |count: usize| COUNTS.into_iter().find(|there| *there >= count).unwrap_or(usual.count));
+        Self {
+            days: read(&all, "days").filter(|days| DAYS.contains(days)).unwrap_or(usual.days),
+            count,
+            text: switch("text", true),
+            links: switch("links", true),
+            pictures: switch("pictures", true),
+            files: switch("files", true),
+            pinned_top: switch("pinned_top", false),
+            paused: ignore.is_none() || switch("paused", true),
+            until: if ignore.is_none() { None } else { read(&all, "until").flatten() },
+            ignore: ignore.unwrap_or_default(),
+            clear_after: switch("clear_after", false),
+            hidden: switch("hidden", false),
+            keys: switch("keys", true),
+            paste: switch("paste", true),
+            at_mouse: switch("at_mouse", false),
+            height: read(&all, "height").unwrap_or_default(),
+            sounds: switch("sounds", false),
+            volume: read(&all, "volume").filter(|volume| *volume <= 100).unwrap_or(usual.volume),
+            sound_new: switch("sound_new", false),
+            largest: read(&all, "largest").filter(|most| LARGEST.contains(most)).unwrap_or(usual.largest),
+            // Never less than the least, whatever it says there.
+            after: read(&all, "after").filter(|after| AFTER.contains(after)).unwrap_or(usual.after),
+            to_top: switch("to_top", true),
+            trim: switch("trim", false),
+            advanced: switch("advanced", false),
+            anchor: read(&all, "anchor").flatten(),
+        }
+    }
+
+    pub fn save(&self, folder: &Path) -> Result<(), String> {
+        disk::write(&file(folder), &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?)
+    }
+
+    pub fn rules(&self) -> Rules {
+        Rules {
+            ignore: self.ignore.iter().map(Source::exe).filter(|exe| !exe.is_empty()).collect(),
+            text: self.text,
+            links: self.links,
+            pictures: self.pictures,
+            files: self.files,
+            paused: self.paused,
+            until: self.until,
+            trim: self.trim,
+            most_picture: self.largest << 20,
+            after: (self.after * 1000).max(LATELY),
+        }
+    }
+
+    pub fn limits(&self) -> Limits {
+        Limits { count: self.count, days: self.days, ..Limits::default() }
+    }
+
+    /// Everything as it was at first, but for what protects something: the ignored programs, a pause, and what's kept out of pictures.
+    pub fn reset(&self) -> Self {
+        Self { ignore: self.ignore.clone(), paused: self.paused, until: self.until, hidden: self.hidden, after: self.after, anchor: self.anchor, advanced: self.advanced, ..Self::default() }
+    }
+
+    pub fn ignores(&self, source: &Source) -> bool {
+        self.ignore.iter().any(|there| there.exe() == source.exe())
+    }
+
+    pub fn ignore(&mut self, source: &Source, on: bool) {
+        self.ignore.retain(|there| there.exe() != source.exe());
+        if on {
+            self.ignore.push(source.clone());
+        }
+    }
+}

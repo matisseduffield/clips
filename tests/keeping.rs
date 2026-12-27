@@ -1,0 +1,656 @@
+//! The history and its files.
+mod common;
+
+use clips::{
+    board::{Format, Memory, Raw, Skip, Taken, Who, take},
+    clip::{Body, Filter},
+    engine::{Engine, Job, State},
+    keeper::{DAY, Keeper, Limits, New},
+    prefs::Prefs,
+    shapes,
+    vault::{self, Broken, Guard},
+    win::Dpapi,
+};
+use common::{Folder, Pretend, app};
+use image::{Rgba, RgbaImage};
+use std::{fs, path::Path, time::Duration};
+
+const T: u64 = 1_800_000_000;
+
+fn open(folder: &Folder) -> Keeper {
+    Keeper::open(&folder.0, Box::new(Pretend(1))).map_err(|(why, _)| why).unwrap()
+}
+
+fn why(folder: &Folder, user: u8) -> Broken {
+    Keeper::open(&folder.0, Box::new(Pretend(user))).err().expect("it should refuse").0
+}
+
+fn text(words: &str) -> New {
+    New::Text(words.into())
+}
+
+fn picture(colour: u8) -> New {
+    New::Picture(shapes::shot_of(&RgbaImage::from_fn(60, 40, |x, y| Rgba([colour, x as u8, y as u8, 255]))).unwrap())
+}
+
+fn lines(keeper: &Keeper) -> Vec<String> {
+    keeper.clips().iter().map(|clip| clip.line().0).collect()
+}
+
+fn found(keeper: &Keeper, search: &str, filter: Filter) -> Vec<String> {
+    keeper.find(search, filter).map(|clip| clip.line().0).collect()
+}
+
+#[test]
+fn it_is_all_there_the_next_time() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.add(text("one"), app("Notes"), T).unwrap();
+    keeper.add(New::Files(vec!["C:\\Made up\\Plan.pdf".into(), "C:\\b".into()]), app("Files"), T + 1).unwrap();
+    let id = keeper.add(picture(9), app("Paint"), T + 2).unwrap();
+    keeper.pin(&id, true, T + 3).unwrap();
+    let (before, whole) = (keeper.clips().to_vec(), keeper.picture(&id, false).unwrap());
+    drop(keeper);
+    let keeper = open(&folder);
+    assert_eq!(keeper.clips(), before);
+    assert_eq!(*keeper.picture(&id, false).unwrap(), *whole);
+    assert!(keeper.picture(&id, true).is_some());
+    assert_eq!(keeper.clips()[0].source, app("Paint"));
+}
+
+#[test]
+fn a_repeat_moves_up_and_stays_one() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let first = keeper.add(text("one"), app("Notes"), T).unwrap();
+    keeper.pin(&first, true, T).unwrap();
+    keeper.add(picture(1), app("Paint"), T + 1).unwrap();
+    keeper.add(New::Files(vec!["C:\\a".into()]), app("Files"), T + 2).unwrap();
+    assert_eq!(keeper.add(text("one"), app("Browser"), T + 9).unwrap(), first);
+    assert_eq!(keeper.clips().len(), 3);
+    let top = &keeper.clips()[0];
+    assert_eq!((top.at, top.pinned, &top.source), (T + 9, true, &app("Browser")));
+    keeper.add(picture(1), app("Paint"), T + 10).unwrap();
+    keeper.add(New::Files(vec!["C:\\a".into()]), app("Files"), T + 11).unwrap();
+    assert_eq!(keeper.clips().len(), 3);
+    keeper.add(text("One"), app("Notes"), T + 12).unwrap();
+    assert_eq!(keeper.clips().len(), 4, "another letter is another copy");
+}
+
+#[test]
+fn nothing_on_disk_can_be_read() {
+    let folder = Folder::new();
+    let secret = "xylophone-marmalade";
+    let mut keeper = open(&folder);
+    let shot = shapes::shot_of(&RgbaImage::from_pixel(700, 300, Rgba([1, 2, 3, 255]))).unwrap();
+    keeper.add(text(secret), app("Kaleidoscope"), T).unwrap();
+    keeper.add(New::Files(vec![format!("C:\\{secret}\\x.txt")]), app("Kaleidoscope"), T).unwrap();
+    keeper.add(New::Picture(shot), app("Kaleidoscope"), T).unwrap();
+    // A list that something else has changed is put aside, and that must be sealed too.
+    let bytes = fs::read(vault::file(&folder.0)).unwrap();
+    fs::write(vault::file(&folder.0), &bytes[..bytes.len() - 5]).unwrap();
+    keeper.add(text("more"), app("Kaleidoscope"), T).unwrap();
+    drop(keeper);
+    let wide: Vec<u8> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let files = folder.files();
+    assert!(files.len() >= 6, "{files:?}");
+    for file in files {
+        let bytes = fs::read(&file).unwrap();
+        let has = |what: &[u8]| bytes.windows(what.len()).any(|part| part == what);
+        assert!(!has(secret.as_bytes()) && !has(&wide) && !has(b"Kaleidoscope") && !has(b"PNG") && !has(b"IHDR") && !has(b"clips\""), "{file:?}");
+        let name = file.to_string_lossy().into_owned();
+        assert!(!name.contains(secret) && !name.ends_with(".tmp"), "{name}");
+    }
+}
+
+#[test]
+fn a_damaged_list_is_never_written_over() {
+    for how in 0..5 {
+        let folder = Folder::new();
+        let mut keeper = open(&folder);
+        keeper.add(text("one"), app("Notes"), T).unwrap();
+        keeper.add(text("two"), app("Notes"), T).unwrap();
+        drop(keeper);
+        let path = vault::file(&folder.0);
+        let good = fs::read(&path).unwrap();
+        let mut bad = good.clone();
+        match how {
+            0 => bad.truncate(good.len() / 2),
+            1 => bad.clear(),
+            2 => bad = vec![0; good.len()],
+            3 => *bad.last_mut().unwrap() ^= 1,
+            _ => bad[60] ^= 1, // in the nonce or the locked key
+        }
+        fs::write(&path, &bad).unwrap();
+        assert_eq!(why(&folder, 1), Broken::Damaged { spare: true }, "{how}");
+        assert_eq!(fs::read(&path).unwrap(), bad, "opening changed it");
+        vault::go_back(&folder.0, &Pretend(1), T).unwrap();
+        assert_eq!(lines(&open(&folder)), ["two", "one"]);
+        let kept = vault::aside(&folder.0).join(T.to_string()).join("clips.dat");
+        assert_eq!(fs::read(kept).unwrap(), bad);
+    }
+}
+
+#[test]
+fn starting_again_keeps_everything_that_was_there() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let id = keeper.add(picture(3), app("Paint"), T).unwrap();
+    drop(keeper);
+    let picture_file = vault::pictures(&folder.0).join(format!("{id}.dat"));
+    let whole = fs::read(&picture_file).unwrap();
+    fs::write(vault::file(&folder.0), b"nonsense").unwrap();
+    fs::write(vault::latest(&folder.0), b"nonsense too").unwrap();
+    assert_eq!(why(&folder, 1), Broken::Damaged { spare: false });
+    assert!(picture_file.exists(), "nothing is tidied away while it's broken");
+    assert!(vault::go_back(&folder.0, &Pretend(1), T).is_err());
+    assert_eq!(fs::read(vault::file(&folder.0)).unwrap(), b"nonsense");
+    vault::start_again(&folder.0, T).unwrap();
+    let mut keeper = open(&folder);
+    assert!(keeper.clips().is_empty());
+    keeper.add(text("new"), app("Notes"), T).unwrap();
+    let aside = vault::aside(&folder.0).join(T.to_string());
+    assert_eq!(fs::read(aside.join("clips.dat")).unwrap(), b"nonsense");
+    assert_eq!(fs::read(aside.join("pictures").join(format!("{id}.dat"))).unwrap(), whole);
+}
+
+#[test]
+fn a_missing_list_is_not_a_new_start_while_the_rest_is_there() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.add(picture(3), app("Paint"), T).unwrap();
+    drop(keeper);
+    fs::remove_file(vault::file(&folder.0)).unwrap();
+    assert_eq!(why(&folder, 1), Broken::Damaged { spare: true });
+    fs::remove_file(vault::latest(&folder.0)).unwrap();
+    assert_eq!(why(&folder, 1), Broken::Damaged { spare: false });
+}
+
+#[test]
+fn another_user_or_a_later_version_is_told_apart_from_damage() {
+    let folder = Folder::new();
+    open(&folder).add(text("one"), app("Notes"), T).unwrap();
+    assert_eq!(why(&folder, 2), Broken::Key);
+    let path = vault::file(&folder.0);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[7] = 2;
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(why(&folder, 1), Broken::Newer);
+}
+
+#[test]
+fn only_one_copy_of_the_program_has_it_open() {
+    let folder = Folder::new();
+    let keeper = open(&folder);
+    assert_eq!(why(&folder, 1), Broken::InUse);
+    drop(keeper);
+    open(&folder);
+}
+
+#[test]
+fn a_list_that_something_else_changed_is_put_aside_before_saving() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.add(text("one"), app("Notes"), T).unwrap();
+    fs::write(vault::file(&folder.0), b"from elsewhere").unwrap();
+    keeper.add(text("two"), app("Notes"), T + 5).unwrap();
+    assert_eq!(fs::read(vault::aside(&folder.0).join((T + 5).to_string()).join("clips.dat")).unwrap(), b"from elsewhere");
+    drop(keeper);
+    assert_eq!(lines(&open(&folder)), ["two", "one"]);
+}
+
+#[test]
+fn a_save_that_fails_changes_nothing() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.add(text("one"), app("Notes"), T).unwrap();
+    // A folder in the way of the file that's written first.
+    let way = folder.0.join("clips.dat.tmp");
+    fs::create_dir(&way).unwrap();
+    assert!(keeper.add(text("two"), app("Notes"), T).is_err());
+    assert!(keeper.add(picture(1), app("Paint"), T).is_err());
+    assert!(keeper.clear(true, T).is_err());
+    assert_eq!(lines(&keeper), ["one"]);
+    assert_eq!(fs::read_dir(vault::pictures(&folder.0)).unwrap().count(), 0, "a picture without a place on the list");
+    fs::remove_dir(&way).unwrap();
+    keeper.add(text("three"), app("Notes"), T).unwrap();
+    drop(keeper);
+    assert_eq!(lines(&open(&folder)), ["three", "one"]);
+}
+
+#[test]
+fn the_oldest_go_when_there_are_too_many_and_pinned_ones_stay() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.limits.count = 6;
+    let first = keeper.add(text("0"), app("Notes"), T).unwrap();
+    keeper.pin(&first, true, T).unwrap();
+    for n in 1..10 {
+        keeper.add(text(&n.to_string()), app("Notes"), T + n).unwrap();
+    }
+    assert_eq!(lines(&keeper), ["9", "8", "7", "6", "5", "0"]);
+    assert_eq!(Limits::default(), Limits { count: 500, days: 30, text: 8 << 20, pictures: 256 << 20 });
+}
+
+#[test]
+fn text_and_pictures_have_only_so_much_room() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.limits.text = 100;
+    for letter in ["a", "b", "c"] {
+        keeper.add(text(&letter.repeat(40)), app("Notes"), T).unwrap();
+    }
+    assert_eq!(keeper.clips().len(), 2);
+    let first = keeper.add(picture(1), app("Paint"), T).unwrap();
+    let Body::Picture { bytes, .. } = keeper.get(&first).unwrap().body else { panic!() };
+    keeper.limits.pictures = bytes * 2 + bytes / 2;
+    keeper.add(picture(2), app("Paint"), T).unwrap();
+    keeper.add(picture(3), app("Paint"), T).unwrap();
+    assert!(keeper.get(&first).is_none());
+    assert_eq!(fs::read_dir(vault::pictures(&folder.0)).unwrap().count(), 4, "its files went along");
+}
+
+#[test]
+fn after_thirty_days_they_go_unless_pinned() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let pinned = keeper.add(text("pinned"), app("Notes"), T).unwrap();
+    keeper.pin(&pinned, true, T).unwrap();
+    keeper.add(text("old"), app("Notes"), T).unwrap();
+    keeper.add(text("newer"), app("Notes"), T + DAY).unwrap();
+    assert_eq!(keeper.next_end(), Some(T + 30 * DAY));
+    assert!(!keeper.tidy(T + 30 * DAY - 1).unwrap());
+    assert!(keeper.tidy(T + 30 * DAY).unwrap());
+    assert_eq!(lines(&keeper), ["newer", "pinned"]);
+    // Unpinned after a year, it doesn't vanish at once.
+    let later = T + 365 * DAY;
+    keeper.pin(&pinned, false, later).unwrap();
+    keeper.tidy(later + 1).unwrap();
+    assert_eq!(lines(&keeper), ["pinned"]);
+    // Neither does everything when the clock goes back.
+    keeper.tidy(T - 400 * DAY).unwrap();
+    assert_eq!(lines(&keeper), ["pinned"]);
+}
+
+#[test]
+fn pins_leave_room_for_what_is_new() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.limits.count = 4;
+    let ids: Vec<String> = ["a", "b", "c"].iter().map(|words| keeper.add(text(words), app("Notes"), T).unwrap()).collect();
+    keeper.pin(&ids[0], true, T).unwrap();
+    keeper.pin(&ids[1], true, T).unwrap();
+    assert!(keeper.pin(&ids[2], true, T).is_err());
+    assert!(!keeper.get(&ids[2]).unwrap().pinned);
+    keeper.add(text("new"), app("Notes"), T).unwrap();
+    assert_eq!(lines(&keeper)[0], "new");
+}
+
+#[test]
+fn search_and_kinds_go_together() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.add(text("Meet at the Café on Friday"), app("Mail"), T).unwrap();
+    keeper.add(text("https://user:made-up@www.example.com/menu?day=friday"), app("Browser"), T).unwrap();
+    keeper.add(text("#3F82EE"), app("Paint"), T).unwrap();
+    keeper.add(New::Files(vec!["C:\\Friday\\Plan.pdf".into(), "C:\\b.txt".into()]), app("Files"), T).unwrap();
+    keeper.add(picture(1), app("Paint"), T).unwrap();
+    let (cafe, menu, plan, image) = ("Meet at the Café on Friday", "example.com", "Plan.pdf", "Image, 60 x 40");
+    assert_eq!(found(&keeper, "", Filter::All), [image, plan, "#3F82EE", menu, cafe]);
+    assert_eq!(found(&keeper, " FRIDAY ", Filter::All), [plan, menu, cafe]);
+    assert_eq!(found(&keeper, "friday café", Filter::All), [cafe]);
+    assert_eq!(found(&keeper, "friday", Filter::Links), [menu]);
+    assert_eq!(found(&keeper, "", Filter::Text), ["#3F82EE", cafe], "colours count as text");
+    assert_eq!(found(&keeper, "", Filter::Images), [image]);
+    assert_eq!(found(&keeper, "b.txt", Filter::Files), [plan]);
+    assert_eq!(found(&keeper, "paint", Filter::All), [image, "#3F82EE"], "the program counts too");
+    assert!(found(&keeper, "nowhere", Filter::All).is_empty());
+    let line = keeper.find("menu", Filter::Links).next().unwrap().line();
+    assert_eq!(line, ("example.com".into(), "/menu?day=friday".into()), "and no password is shown");
+}
+
+#[test]
+fn what_is_deleted_is_gone_from_every_file() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let gone = keeper.add(picture(1), app("Paint"), T).unwrap();
+    keeper.add(text("stays"), app("Notes"), T).unwrap();
+    keeper.delete(&gone, T).unwrap();
+    assert_eq!(fs::read(vault::file(&folder.0)).unwrap(), fs::read(vault::latest(&folder.0)).unwrap(), "the copy still has it");
+    assert_eq!(fs::read_dir(vault::pictures(&folder.0)).unwrap().count(), 0);
+    keeper.delete("no such one", T).unwrap();
+    assert_eq!(lines(&keeper), ["stays"]);
+}
+
+#[test]
+fn clearing_leaves_pinned_ones_unless_they_should_go_too() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let pinned = keeper.add(picture(1), app("Paint"), T).unwrap();
+    keeper.pin(&pinned, true, T).unwrap();
+    keeper.add(text("one"), app("Notes"), T).unwrap();
+    keeper.clear(false, T).unwrap();
+    assert_eq!(keeper.clips().len(), 1);
+    assert!(keeper.picture(&pinned, false).is_some());
+    // Something put aside from earlier.
+    fs::create_dir_all(vault::aside(&folder.0).join("1")).unwrap();
+    let old = fs::read(vault::file(&folder.0)).unwrap();
+    keeper.clear(true, T).unwrap();
+    assert!(keeper.clips().is_empty() && !vault::aside(&folder.0).exists());
+    assert_eq!(fs::read_dir(vault::pictures(&folder.0)).unwrap().count(), 0);
+    let new = fs::read(vault::file(&folder.0)).unwrap();
+    assert_ne!(old[12..45], new[12..45], "there's a new key");
+    keeper.add(text("after"), app("Notes"), T).unwrap();
+    drop(keeper);
+    assert_eq!(lines(&open(&folder)), ["after"]);
+}
+
+#[test]
+fn a_lost_or_swapped_picture_is_noticed_and_a_repeat_mends_it() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let (a, b) = (keeper.add(picture(1), app("Paint"), T).unwrap(), keeper.add(picture(2), app("Paint"), T).unwrap());
+    let file = |id: &str| vault::pictures(&folder.0).join(format!("{id}.dat"));
+    fs::copy(file(&b), file(&a)).unwrap();
+    assert!(keeper.picture(&a, false).is_none(), "another picture in its place");
+    keeper.add(picture(1), app("Paint"), T).unwrap();
+    assert!(keeper.picture(&a, false).is_some());
+}
+
+#[test]
+fn strays_go_and_other_files_stay() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let id = keeper.add(picture(1), app("Paint"), T).unwrap();
+    drop(keeper);
+    let pictures = vault::pictures(&folder.0);
+    let stray = pictures.join(format!("{}.dat", "0".repeat(32)));
+    let half = pictures.join(format!("{id}.dat.tmp"));
+    let theirs = pictures.join("my own notes.dat");
+    for path in [&stray, &half, &theirs] {
+        fs::write(path, b"x").unwrap();
+    }
+    let keeper = open(&folder);
+    assert!(!stray.exists() && !half.exists() && theirs.exists());
+    assert!(keeper.picture(&id, false).is_some());
+}
+
+#[test]
+fn windows_own_lock_works_for_a_made_up_key() {
+    let (key, locked) = ([7u8; 32], Dpapi.lock(&[7u8; 32]).unwrap());
+    assert!(!locked.windows(32).any(|part| part == key));
+    assert_eq!(*Dpapi.unlock(&locked).unwrap(), key);
+    let mut bad = locked.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(Dpapi.unlock(&bad).is_err() && Dpapi.unlock(b"").is_err());
+    let folder = Folder::new();
+    let real = |folder: &Path| Keeper::open(folder, Box::new(Dpapi)).map_err(|(why, _)| why).unwrap();
+    real(&folder.0).add(text("one"), app("Notes"), T).unwrap();
+    assert_eq!(lines(&real(&folder.0)), ["one"]);
+}
+
+#[test]
+fn a_running_program_has_a_name() {
+    let me = clips::win::program(std::process::id()).unwrap();
+    // The name is from the file's details, which are the same for everything built here.
+    assert!(me.exe().starts_with("keeping") && me.name == "Clips", "{me:?}");
+    assert!(clips::win::program(0).is_none());
+}
+
+// ------------------------------------------------------------ the threads
+
+fn engine(folder: &Folder, board: &Memory) -> (Engine, std::sync::mpsc::Receiver<()>) {
+    let (send, receive) = std::sync::mpsc::channel();
+    let engine = Engine::start(folder.0.clone(), &Prefs::default(), Box::new(Pretend(1)), Box::new(board.clone()), move || {
+        let _ = send.send(());
+    });
+    (engine, receive)
+}
+
+fn done(woken: &std::sync::mpsc::Receiver<()>) {
+    woken.recv_timeout(Duration::from_secs(20)).expect("nothing happened");
+}
+
+fn with<T>(engine: &Engine, what: impl FnOnce(&mut Keeper) -> T) -> T {
+    match &mut *engine.state.lock().unwrap() {
+        State::Open(keeper) => what(keeper),
+        State::Broken(why, _) => panic!("{why}"),
+    }
+}
+
+#[test]
+fn putting_one_back_does_not_record_it_again() {
+    let (folder, board) = (Folder::new(), Memory::default());
+    let (engine, woken) = engine(&folder, &board);
+    let paths = vec!["C:\\Made up\\Plan.pdf".to_owned()];
+    for raw in [Raw::Text("Grüße\r\n✓".into()), Raw::Files(paths.clone())] {
+        engine.ask(Job::New(Taken { raw, source: app("Notes") }));
+        done(&woken);
+    }
+    let ids: Vec<String> = with(&engine, |keeper| keeper.clips().iter().map(|clip| clip.id.clone()).collect());
+    let version = with(&engine, |keeper| keeper.version);
+    let look = |format| board.0.lock().unwrap().all.iter().find(|(there, _)| *there == format).map(|(_, bytes)| bytes.clone()).unwrap();
+    engine.ask(Job::Copy(ids[1].clone(), None));
+    done(&woken);
+    assert_eq!(shapes::text(&look(Format::Text)), "Grüße\r\n✓");
+    assert_eq!(board.0.lock().unwrap().all[0].0, Format::Ours, "the mark goes first");
+    assert_eq!(take(&mut board.clone(), &Default::default(), &[Who::App(app("Notes"))], "clips.exe"), Err(Skip::Ours));
+    engine.ask(Job::Copy(ids[0].clone(), None));
+    done(&woken);
+    assert_eq!(shapes::files(&look(Format::Files)), paths);
+    assert_eq!(with(&engine, |keeper| keeper.version), version, "nothing moved");
+}
+
+#[test]
+fn a_picture_goes_there_and_back_and_trouble_is_told() {
+    let (folder, board) = (Folder::new(), Memory::default());
+    let (engine, woken) = engine(&folder, &board);
+    let own = RgbaImage::from_fn(31, 17, |x, y| Rgba([x as u8, y as u8, 77, 255]));
+    engine.ask(Job::New(Taken { raw: Raw::Dib(shapes::dib_v5(&own).into()), source: app("Paint") }));
+    done(&woken);
+    let id = with(&engine, |keeper| keeper.clips()[0].id.clone());
+    engine.ask(Job::Copy(id.clone(), None));
+    done(&woken);
+    let there = board.0.lock().unwrap().all.clone();
+    assert_eq!(there.iter().map(|(format, _)| *format).collect::<Vec<_>>(), [Format::Ours, Format::DibV5, Format::Png]);
+    assert_eq!(shapes::picture(&there[2].1).unwrap(), own);
+    assert_eq!(there[1].1, shapes::dib_v5(&own));
+    assert_eq!(*engine.trouble.lock().unwrap(), None);
+    board.0.lock().unwrap().busy = true;
+    engine.ask(Job::Copy(id, None));
+    done(&woken);
+    assert!(engine.trouble.lock().unwrap().is_some());
+}
+
+#[test]
+fn a_broken_history_takes_nothing_until_it_is_mended() {
+    let (folder, board) = (Folder::new(), Memory::default());
+    open(&folder).add(text("one"), app("Notes"), T).unwrap();
+    fs::write(vault::file(&folder.0), b"nonsense").unwrap();
+    let (engine, woken) = engine(&folder, &board);
+    engine.ask(Job::New(Taken { raw: Raw::Text("two".into()), source: app("Notes") }));
+    done(&woken);
+    assert_eq!(fs::read(vault::file(&folder.0)).unwrap(), b"nonsense");
+    engine.repair(true, &Prefs::default()).unwrap();
+    assert_eq!(with(&engine, |keeper| lines(keeper)), ["one"]);
+}
+
+#[test]
+fn settings_survive_and_when_in_doubt_it_is_paused() {
+    let folder = Folder::new();
+    assert_eq!(Prefs::load(&folder.0), Prefs::default());
+    let mut prefs = Prefs { days: 7, count: 100, anchor: Some((5, 6)), ..Default::default() };
+    prefs.ignore(&app("Notes"), true);
+    prefs.save(&folder.0).unwrap();
+    assert_eq!(Prefs::load(&folder.0), prefs);
+    assert!(prefs.rules().ignore.contains("notes.exe"));
+    let file = folder.0.join("settings.json");
+    fs::write(&file, r#"{"days": 12, "count": "many", "ignore": [], "paused": false, "later": 1}"#).unwrap();
+    assert_eq!(Prefs::load(&folder.0), Prefs::default());
+    fs::write(&file, r#"{"ignore": 5, "paused": false}"#).unwrap();
+    assert!(Prefs::load(&folder.0).paused);
+    fs::write(&file, "nonsense").unwrap();
+    assert!(Prefs::load(&folder.0).paused);
+    assert_eq!(fs::read(folder.0.join("settings damaged.json")).unwrap(), b"nonsense");
+}
+
+#[test]
+fn settings_of_the_first_version_carry_over() {
+    let folder = Folder::new();
+    // As 0.1.0 wrote them.
+    let old = r#"{"days":7,"count":250,"pictures":false,"ignore":[{"name":"Notes","path":"C:\\Made up\\notes.exe"}],"paused":true,"advanced":true,"anchor":[100,1390]}"#;
+    fs::write(folder.0.join("settings.json"), old).unwrap();
+    let prefs = Prefs::load(&folder.0);
+    // There's no 250 any more, and the next one up loses nothing.
+    let same = Prefs { days: 7, count: 500, pictures: false, ignore: vec![app("Notes")], paused: true, advanced: true, anchor: Some((100, 1390)), ..Prefs::default() };
+    assert_eq!(prefs, same);
+    assert!(prefs.keys && prefs.paste && !prefs.sounds && !prefs.hidden && !prefs.clear_after);
+    prefs.save(&folder.0).unwrap();
+    assert_eq!(Prefs::load(&folder.0), same);
+}
+
+#[test]
+fn strange_numbers_in_the_settings_never_make_it_less_careful() {
+    let folder = Folder::new();
+    fs::write(folder.0.join("settings.json"), r#"{"ignore":[],"paused":false,"after":0,"days":-4,"count":99999,"largest":"all","height":"Huge","until":"soon"}"#).unwrap();
+    let prefs = Prefs::load(&folder.0);
+    assert_eq!(prefs, Prefs::default());
+    assert_eq!(Prefs { after: 0, ..Prefs::default() }.rules().after, clips::board::LATELY);
+}
+
+#[test]
+fn always_is_always() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.limits.days = 0;
+    keeper.add(text("old"), app("Notes"), T).unwrap();
+    assert_eq!(keeper.next_end(), None);
+    keeper.tidy(T + 5000 * DAY).unwrap();
+    assert_eq!(lines(&keeper), ["old"]);
+}
+
+#[test]
+fn how_many_would_go_is_known_before_they_do() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.limits.days = 0;
+    let first = keeper.add(text("0"), app("Notes"), T).unwrap();
+    keeper.pin(&first, true, T).unwrap();
+    for n in 1..9 {
+        keeper.add(text(&n.to_string()), app("Notes"), T + n * DAY).unwrap();
+    }
+    let now = T + 9 * DAY;
+    assert_eq!(keeper.too_many(Limits { days: 7, ..Limits::default() }, now), 2);
+    assert_eq!(keeper.too_many(Limits { count: 4, days: 0, ..Limits::default() }, now), 5);
+    assert_eq!(keeper.too_many(Limits::default(), now), 0);
+    assert_eq!(keeper.clips().len(), 9, "it was only a question");
+    keeper.limits.days = 7;
+    keeper.tidy(now).unwrap();
+    assert_eq!(keeper.clips().len(), 7);
+}
+
+#[test]
+fn what_is_copied_again_can_stay_where_it_is() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.to_top = false;
+    keeper.add(text("one"), app("Notes"), T).unwrap();
+    keeper.add(text("two"), app("Notes"), T + 1).unwrap();
+    keeper.add(text("one"), app("Mail"), T + 20 * DAY).unwrap();
+    assert_eq!(lines(&keeper), ["two", "one"]);
+    // It still counts as used, so it isn't the next to go.
+    keeper.tidy(T + 40 * DAY).unwrap();
+    assert_eq!(lines(&keeper), ["one"]);
+}
+
+#[test]
+fn the_sums_are_right() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    assert_eq!(keeper.sums(), ([0; 4], 0));
+    keeper.add(text("Hello"), app("Notes"), T).unwrap();
+    assert_eq!(keeper.sums(), ([1, 0, 0, 0], 5));
+    keeper.add(text("#3F82EE"), app("Notes"), T).unwrap();
+    keeper.add(text("https://example.com/a"), app("Notes"), T).unwrap();
+    keeper.add(picture(1), app("Paint"), T).unwrap();
+    let (kinds, bytes) = keeper.sums();
+    assert_eq!(kinds, [2, 1, 1, 0]);
+    assert!(bytes > 100);
+}
+
+#[test]
+fn clearing_at_the_end_leaves_only_pinned_ones() {
+    let folder = Folder::new();
+    let fill = || {
+        let mut keeper = open(&folder);
+        let first = keeper.add(text("pinned"), app("Notes"), clips::engine::now()).unwrap();
+        keeper.pin(&first, true, T).unwrap();
+        keeper.add(text("secret plan"), app("Notes"), clips::engine::now()).unwrap();
+    };
+    let start = |prefs: &Prefs| Engine::start(folder.0.clone(), prefs, Box::new(Pretend(1)), Box::new(Memory::default()), || {});
+    fill();
+    let engine = start(&Prefs::default());
+    Engine::last_clear(&engine.state);
+    assert!(matches!(*engine.state.lock().unwrap(), State::Broken(..)), "something could still be added");
+    drop(engine);
+    assert_eq!(lines(&open(&folder)), ["pinned"]);
+    // The power went before it could. The next start does it.
+    fill();
+    assert_eq!(open(&folder).clips().len(), 2);
+    let engine = start(&Prefs { clear_after: true, ..Prefs::default() });
+    let State::Open(keeper) = &*engine.state.lock().unwrap() else { panic!() };
+    assert_eq!(lines(keeper), ["pinned"]);
+}
+
+#[test]
+fn pictures_over_the_largest_size_are_left_out() {
+    let (folder, board) = (Folder::new(), Memory::default());
+    let (engine, woken) = engine(&folder, &board);
+    let own = RgbaImage::from_fn(64, 64, |x, y| Rgba([(x * 37 + y * 91) as u8, (x * y) as u8, (x ^ y) as u8, 255]));
+    let new = || Job::New(Taken { raw: Raw::Dib(shapes::dib_v5(&own).into()), source: app("Paint") });
+    engine.rules.lock().unwrap().most_picture = 100;
+    engine.ask(new());
+    done(&woken);
+    assert_eq!(with(&engine, |keeper| keeper.clips().len()), 0);
+    engine.rules.lock().unwrap().most_picture = 5 << 20;
+    engine.ask(new());
+    done(&woken);
+    assert_eq!(with(&engine, |keeper| keeper.clips().len()), 1);
+}
+
+#[test]
+fn settings_of_0_2_0_carry_over_and_the_new_ones_start_quiet() {
+    let folder = Folder::new();
+    let old = r#"{"days":90,"count":1000,"text":true,"links":true,"pictures":false,"files":true,"pinned_top":true,"ignore":[{"name":"Notes","path":"C:\\Made up\\notes.exe"}],"paused":false,"until":null,"clear_after":false,"hidden":true,"keys":false,"paste":false,"at_mouse":true,"height":"Tall","sounds":true,"largest":10,"after":30,"to_top":false,"trim":true,"advanced":true,"anchor":[100,200]}"#;
+    fs::write(folder.0.join("settings.json"), old).unwrap();
+    let prefs = Prefs::load(&folder.0);
+    assert!(prefs.sounds && !prefs.sound_new && prefs.volume == 60);
+    // Everything else is as it was: written out again, only the two new ones are added.
+    prefs.save(&folder.0).unwrap();
+    let mut now: serde_json::Value = serde_json::from_slice(&fs::read(folder.0.join("settings.json")).unwrap()).unwrap();
+    assert!(now.as_object_mut().unwrap().remove("volume").is_some() && now.as_object_mut().unwrap().remove("sound_new").is_some());
+    assert_eq!(now, serde_json::from_str::<serde_json::Value>(old).unwrap());
+    fs::write(folder.0.join("settings.json"), old.replace("\"sounds\":true", "\"sounds\":true,\"volume\":250")).unwrap();
+    assert_eq!(Prefs::load(&folder.0).volume, 60);
+}
+
+/// Nothing can be heard: it's all noughts. With the program's own protection on, as that decides what Windows may load for it.
+#[test]
+#[ignore = "opens the speakers for a moment"]
+fn windows_plays_what_it_is_given() {
+    popup::careful::harden();
+    let start = std::time::Instant::now();
+    assert!(popup::platform::play_through(&clips::sounds::silence(200)));
+    assert!(start.elapsed() >= Duration::from_millis(150), "it can't have been played: {:?}", start.elapsed());
+}
+
+/// `CLIPS_SOUNDS=<folder> cargo test sounds_as_files -- --ignored` writes each one there. Nothing is played.
+#[test]
+#[ignore = "only when the files are wanted"]
+fn sounds_as_files() {
+    let folder = std::path::PathBuf::from(std::env::var_os("CLIPS_SOUNDS").expect("CLIPS_SOUNDS says where they go"));
+    fs::create_dir_all(&folder).unwrap();
+    for which in clips::sounds::Sound::ALL {
+        fs::write(folder.join(format!("{which:?}.wav")), clips::sounds::wav(which, 60)).unwrap();
+    }
+}
