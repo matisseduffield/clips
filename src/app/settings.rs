@@ -136,7 +136,8 @@ impl App {
 
     fn settings_window(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let all = Rect::from_min_size(Pos2::ZERO, SETTINGS);
+        // On a small screen, or a large scale, there's less room than that.
+        let all = Rect::from_min_size(Pos2::ZERO, SETTINGS.min(ctx.content_rect().size()));
         ui.painter().rect_filled(all, 0.0, PANEL);
         // It can be dragged by whatever isn't there to be pressed.
         if ui.interact(all, Id::unique("window"), Sense::drag()).drag_started_by(PointerButton::Primary) {
@@ -198,7 +199,7 @@ impl App {
             (Section::General, 55.0, Icon::Sliders, GREY, "General"),
             (Section::History, 91.0, Icon::Clock, BLUE, "History"),
             (Section::Privacy, 127.0, Icon::Lock, LEAF, "Privacy"),
-            (Section::About, 500.0, Icon::Info, GREY, "About"),
+            (Section::About, side.bottom() - 80.0, Icon::Info, GREY, "About"),
         ] {
             let rect = place(top);
             let answer = press(ui, rect, Id::unique(("section", section)), words);
@@ -218,7 +219,7 @@ impl App {
                 self.turn_page(&ctx);
             }
         }
-        let rect = place(536.0);
+        let rect = place(side.bottom() - 44.0);
         let answer = press(ui, rect, Id::unique("quit"), "Quit Clips");
         let lit = near(&ctx, &answer);
         glow(painter, rect, 9, white(12), lit);
@@ -231,6 +232,16 @@ impl App {
         }
     }
 
+    /// A page that's `long` and may not fit where it's shown. Gives back what to draw it on and where its top is.
+    fn rolled(&mut self, ui: &egui::Ui, room: Rect, long: f32) -> (egui::Ui, f32) {
+        let list = room.expand2(vec2(4.0, 0.0));
+        let scroll = self.roll(ui, list.expand2(vec2(8.0, 0.0)), list, long);
+        let mut part = fade(ui, "scrolled", 1.0);
+        part.set_clip_rect(list.intersect(ui.clip_rect()));
+        let top = list.top() - motion::near(ui.ctx(), scroll);
+        (part, top)
+    }
+
     // ------------------------------------------------------------ general
 
     fn general(&mut self, ui: &egui::Ui, room: Rect) {
@@ -240,12 +251,8 @@ impl App {
         let sounds = motion::travel(ui.ctx(), Id::unique("sounds open"), f32::from(u8::from(self.prefs.sounds)), motion::SMOOTH);
         let more = self.advanced_open(ui.ctx());
         let long = 23.0 + 112.0 + 12.0 + LINE * (1.0 + 2.0 * keys) + 10.0 + LINE * (2.0 + 2.0 * sounds) + 10.0 + LINE * (1.0 + more);
-        let list = Rect::from_min_max(room.min + vec2(-4.0, 45.0), room.max + vec2(4.0, 0.0));
-        let scroll = self.roll(ui, list.expand2(vec2(8.0, 0.0)), list, long);
-        let mut part = fade(ui, "scrolled", 1.0);
-        part.set_clip_rect(list.intersect(ui.clip_rect()));
-        let ui = &part;
-        let mut y = list.top() - motion::near(ui.ctx(), scroll);
+        let (ui, mut y) = self.rolled(ui, room.with_min_y(room.top() + 45.0), long);
+        let ui = &ui;
         write(ui.painter(), pos2(room.left() + 2.0, y + 8.0), "Popup height", bold(12.5), 200.0, QUIET);
         y += 23.0;
         let wide = (room.width() - 20.0) / 3.0;
@@ -397,7 +404,10 @@ impl App {
 
     fn history_page(&mut self, ui: &egui::Ui, room: Rect) {
         title(ui, room, "History");
-        let hero = Rect::from_min_size(room.min + vec2(0.0, 45.0), vec2(room.width(), 92.0));
+        let long = 92.0 + 12.0 + 4.0 * LINE + 10.0 + LINE * (1.0 + 3.0 * self.advanced_open(ui.ctx()));
+        let (ui, top) = self.rolled(ui, room.with_min_y(room.top() + 45.0), long);
+        let ui = &ui;
+        let hero = Rect::from_min_size(pos2(room.left(), top), vec2(room.width(), 92.0));
         let (kinds, bytes) = self.keep(|keeper| keeper.sums()).unwrap_or_default();
         let many = kinds.iter().sum::<usize>();
         hero_card(ui.painter(), hero, BLUE, Icon::Clock, &copies(many), &size(bytes));
@@ -458,7 +468,10 @@ impl App {
     fn privacy(&mut self, ui: &egui::Ui, room: Rect) {
         let ctx = ui.ctx().clone();
         title(ui, room, "Privacy");
-        let hero = Rect::from_min_size(room.min + vec2(0.0, 45.0), vec2(room.width(), 92.0));
+        let long = 92.0 + 12.0 + 4.0 * LINE + 10.0 + LINE * (1.0 + self.advanced_open(&ctx));
+        let (ui, top) = self.rolled(ui, room.with_min_y(room.top() + 45.0), long);
+        let ui = &ui;
+        let hero = Rect::from_min_size(pos2(room.left(), top), vec2(room.width(), 92.0));
         hero_card(ui.painter(), hero, LEAF, Icon::Lock, "Encrypted", "Only on this PC");
         let y = hero.bottom() + 12.0;
         card(ui.painter(), rows(room, y, 0, 4.0));
@@ -489,8 +502,10 @@ impl App {
             self.turn_page(&ctx);
         }
         write_to(ui.painter(), rows(room, y, 1, 1.0).right_center() - vec2(34.0, 0.0), &many, medium(13.5), 40.0, QUIET);
-        if line(ui, rows(room, y, 2, 1.0), &Line { icon: Icon::Bin, colour: RED, words: "Clear when I quit", end: End::Switch(self.prefs.clear_after), below: true }).clicked() {
-            self.prefs.clear_after ^= true;
+        // Shutting down is quitting too, so the last one does more than the one before it.
+        let on = if self.prefs.clear_after { 2 } else { usize::from(self.prefs.clear_restart) };
+        if let Some(at) = choice(ui, rows(room, y, 2, 1.0), (Icon::Bin, RED, "Clear by itself", true), &["Never", "After a restart", "When I quit"], on) {
+            (self.prefs.clear_restart, self.prefs.clear_after) = (at == 1, at == 2);
             self.changed();
         }
         if line(ui, rows(room, y, 3, 1.0), &Line { icon: Icon::Eye, colour: PINK, words: "Hide from screenshots", end: End::Switch(self.prefs.hidden), below: true }).clicked() {
@@ -610,8 +625,10 @@ impl App {
     // ------------------------------------------------------------ about
 
     fn about(&mut self, ui: &egui::Ui, room: Rect) {
+        let (ui, top) = self.rolled(ui, room, 372.0 + notice::SWITCH + LINE);
+        let ui = &ui;
         let painter = ui.painter();
-        let middle = pos2(room.center().x, room.top() + 118.0);
+        let middle = pos2(room.center().x, top + 118.0);
         mark(painter, middle, 88.0);
         write_mid(painter, middle + vec2(0.0, 72.0), NAME, bold(22.0), 200.0, TEXT);
         write_mid(painter, middle + vec2(0.0, 96.0), &format!("Version {VERSION}"), medium(13.0), 200.0, QUIET);

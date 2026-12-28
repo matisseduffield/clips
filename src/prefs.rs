@@ -49,6 +49,8 @@ pub struct Prefs {
     pub until: Option<u64>,
     /// All but what's pinned goes when the program ends.
     pub clear_after: bool,
+    /// The same at the first start after Windows was restarted, or someone signed out.
+    pub clear_restart: bool,
     /// From screenshots and recordings.
     pub hidden: bool,
     /// Windows and V.
@@ -88,6 +90,7 @@ impl Default for Prefs {
             paused: false,
             until: None,
             clear_after: false,
+            clear_restart: false,
             hidden: false,
             keys: true,
             paste: true,
@@ -158,6 +161,7 @@ impl Prefs {
             until: if ignore.is_none() { None } else { read(&all, "until").flatten() },
             ignore: ignore.unwrap_or_default(),
             clear_after: switch("clear_after", false),
+            clear_restart: switch("clear_restart", false),
             hidden: switch("hidden", false),
             keys: switch("keys", true),
             paste: switch("paste", true),

@@ -7,7 +7,7 @@ use crate::{
     vault::{self, Broken, Contents, Guard, Vault},
     win,
 };
-use std::{fs, os::windows::fs::OpenOptionsExt, path::{Path, PathBuf}};
+use std::{collections::HashSet, fs, os::windows::fs::OpenOptionsExt, path::{Path, PathBuf}};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const DAY: u64 = 86_400;
@@ -45,6 +45,8 @@ pub struct Keeper {
     pub limits: Limits,
     /// What's copied again moves up.
     pub to_top: bool,
+    /// What's too old goes when something new comes. Not while the clock may be wrong.
+    pub ages: bool,
     /// Goes up with every change.
     pub version: u64,
     /// Held for as long as this is, so that two copies of the program don't save over each other.
@@ -66,7 +68,7 @@ impl Keeper {
         match vault::open(folder, &*guard) {
             Ok((contents, vault)) => {
                 vault::drop_strays(folder, &contents);
-                Ok(Self { folder: folder.to_owned(), guard, vault, contents, limits: Limits::default(), to_top: true, version: 0, _only: only })
+                Ok(Self { folder: folder.to_owned(), guard, vault, contents, limits: Limits::default(), to_top: true, ages: true, version: 0, _only: only })
             }
             Err(why) => Err((why, guard)),
         }
@@ -97,10 +99,14 @@ impl Keeper {
         let before = std::mem::replace(&mut self.contents, next);
         self.version += 1;
         let copied = self.vault.save_copy(&self.folder);
-        for clip in before.clips.iter().filter(|clip| matches!(clip.body, Body::Picture { .. })) {
-            if self.get(&clip.id).is_none() {
-                vault::drop_picture(&self.folder, &clip.id);
-            }
+        let stay: HashSet<&str> = self.contents.clips.iter().map(|clip| clip.id.as_str()).collect();
+        let mut gone = before.clips.iter().filter(|clip| !stay.contains(clip.id.as_str())).peekable();
+        if gone.peek().is_some() {
+            // If something holds on to it, it goes with the next one.
+            let _ = vault::drop_previous(&self.folder);
+        }
+        for clip in gone.filter(|clip| matches!(clip.body, Body::Picture { .. })) {
+            vault::drop_picture(&self.folder, &clip.id);
         }
         copied
     }
@@ -141,6 +147,10 @@ impl Keeper {
             New::Text(text) => Body::of_text(text),
             New::Files(paths) => Body::Files(paths),
             New::Picture(shot) => {
+                if self.vault.seen().is_none() {
+                    // A picture without any list looks like damage, should the PC stop before that's saved.
+                    self.save(self.contents.clone(), now)?;
+                }
                 self.save_shot(&id, &shot)?;
                 Body::Picture { wide: shot.wide, high: shot.high, bytes: (shot.png.len() + shot.small.len()) as u64, hash: shot.hash }
             }
@@ -166,7 +176,7 @@ impl Keeper {
 
     /// Takes out what's too old, and from the oldest end what there's no room for. Pinned ones stay.
     fn trim(&self, contents: &mut Contents, now: u64) {
-        Self::cut(self.limits, contents, now);
+        Self::cut(Limits { days: if self.ages { self.limits.days } else { 0 }, ..self.limits }, contents, now);
     }
 
     fn cut(limits: Limits, contents: &mut Contents, now: u64) {
@@ -217,7 +227,7 @@ impl Keeper {
     /// Takes out what's too old by now. True if anything went.
     pub fn tidy(&mut self, now: u64) -> Result<bool, String> {
         let mut next = self.contents.clone();
-        self.trim(&mut next, now);
+        Self::cut(self.limits, &mut next, now);
         if next.clips.len() == self.contents.clips.len() {
             return Ok(false);
         }
@@ -230,6 +240,15 @@ impl Keeper {
             return None;
         }
         self.contents.clips.iter().filter(|clip| !clip.pinned).map(|clip| clip.fresh + self.limits.days * DAY).min()
+    }
+
+    /// The clock was wrong when these were copied, by this many seconds.
+    pub fn shift(&mut self, ids: &[String], by: i64, now: u64) -> Result<(), String> {
+        let mut next = self.contents.clone();
+        for clip in next.clips.iter_mut().filter(|clip| ids.contains(&clip.id)) {
+            (clip.at, clip.fresh) = (clip.at.saturating_add_signed(by), clip.fresh.saturating_add_signed(by));
+        }
+        if next == self.contents { Ok(()) } else { self.save(next, now) }
     }
 
     pub fn pin(&mut self, id: &str, on: bool, now: u64) -> Result<(), String> {
@@ -253,7 +272,8 @@ impl Keeper {
         if next.clips.len() == self.contents.clips.len() { Ok(()) } else { self.save(next, now) }
     }
 
-    /// Everything but what's pinned, or really everything. Then there's a new key as well, and nothing that was put aside stays.
+    /// Everything but what's pinned, or really everything. Then there's a new key as well, and nothing stays that was put aside or
+    /// copied for a new version.
     pub fn clear(&mut self, pinned_too: bool, now: u64) -> Result<(), String> {
         let mut next = self.contents.clone();
         next.clips.retain(|clip| clip.pinned && !pinned_too);
@@ -267,10 +287,11 @@ impl Keeper {
                 }
                 return Err(why);
             }
-            return match fs::remove_dir_all(vault::aside(&self.folder)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Some old files couldn’t be deleted: {e}")),
+            let aside = match fs::remove_dir_all(vault::aside(&self.folder)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             };
+            return aside.and(disk::patiently(|| vault::drop_previous(&self.folder))).map_err(|e| format!("Some old files couldn’t be deleted: {e}"));
         }
         self.save(next, now)
     }

@@ -13,7 +13,13 @@ use clips::{
 };
 use common::{Folder, Pretend, app};
 use image::{Rgba, RgbaImage};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}},
+    time::Duration,
+};
+use zeroize::Zeroizing;
 
 const T: u64 = 1_800_000_000;
 
@@ -164,6 +170,22 @@ fn a_missing_list_is_not_a_new_start_while_the_rest_is_there() {
     assert_eq!(why(&folder, 1), Broken::Damaged { spare: true });
     fs::remove_file(vault::latest(&folder.0)).unwrap();
     assert_eq!(why(&folder, 1), Broken::Damaged { spare: false });
+}
+
+#[test]
+fn a_first_picture_that_is_cut_short_is_no_damage() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    // Something in the way of the pictures: that's as far as it gets.
+    let way = vault::pictures(&folder.0);
+    fs::write(&way, b"").unwrap();
+    assert!(keeper.add(picture(3), app("Paint"), T).is_err());
+    drop(keeper);
+    fs::remove_file(&way).unwrap();
+    fs::create_dir(&way).unwrap();
+    fs::write(way.join(format!("{}.dat", "0".repeat(32))), b"half of it").unwrap();
+    assert!(open(&folder).clips().is_empty());
+    assert_eq!(fs::read_dir(&way).unwrap().count(), 0);
 }
 
 #[test]
@@ -386,6 +408,35 @@ fn what_is_deleted_is_gone_from_every_file() {
 }
 
 #[test]
+fn what_is_deleted_is_gone_from_the_copy_for_a_new_version_too() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let copy = folder.0.join("previous");
+    let update = || {
+        // As `renew` does it.
+        fs::create_dir_all(&copy).unwrap();
+        for name in ["clips.dat", "clips latest.dat"] {
+            fs::copy(folder.0.join(name), copy.join(name)).unwrap();
+        }
+        fs::write(copy.join("settings.json"), "{}").unwrap();
+    };
+    let left = || fs::read_dir(&copy).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+    let id = keeper.add(text("one"), app("Notes"), T).unwrap();
+    update();
+    keeper.add(text("two"), app("Notes"), T).unwrap();
+    assert_eq!(left().len(), 3, "nothing in it has gone yet");
+    keeper.delete(&id, T).unwrap();
+    assert_eq!(left(), ["settings.json"], "deleted");
+    update();
+    keeper.tidy(T + 40 * DAY).unwrap();
+    assert_eq!(left(), ["settings.json"], "too old");
+    // Also with nothing left to delete.
+    update();
+    keeper.clear(true, T).unwrap();
+    assert_eq!(left(), ["settings.json"], "cleared");
+}
+
+#[test]
 fn clearing_leaves_pinned_ones_unless_they_should_go_too() {
     let folder = Folder::new();
     let mut keeper = open(&folder);
@@ -489,6 +540,94 @@ fn engine(folder: &Folder, board: &Memory) -> (Engine, std::sync::mpsc::Receiver
     (engine, receive)
 }
 
+/// A clock that's set by hand: what it says, and how long the PC has been on.
+#[derive(Clone)]
+struct Hands(Arc<Mutex<(u64, u64)>>);
+
+impl Default for Hands {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new((clips::engine::now(), 5))))
+    }
+}
+
+impl Hands {
+    fn pass(&self, seconds: u64) {
+        let mut at = self.0.lock().unwrap();
+        *at = (at.0 + seconds, at.1 + seconds);
+    }
+    fn set(&self, to: u64) {
+        self.0.lock().unwrap().0 = to;
+    }
+}
+
+fn engine_by(clock: &Hands, folder: &Folder, board: &Memory) -> (Engine, std::sync::mpsc::Receiver<()>) {
+    let (send, receive) = std::sync::mpsc::channel();
+    let hands = clock.0.clone();
+    let look = move || {
+        let (now, on) = *hands.lock().unwrap();
+        (now, Duration::from_secs(on))
+    };
+    let engine = Engine::start_by(Box::new(look), folder.0.clone(), &Prefs::default(), Box::new(Pretend(1)), Box::new(board.clone()), move || {
+        let _ = send.send(());
+    });
+    (engine, receive)
+}
+
+fn copied(engine: &Engine, woken: &std::sync::mpsc::Receiver<()>, words: &str) {
+    engine.ask(Job::New(Taken { raw: Raw::Text(words.into()), source: app("Notes") }));
+    done(woken);
+}
+
+#[test]
+fn a_clock_that_is_wrong_for_a_moment_costs_nothing() {
+    let real = clips::engine::now();
+    let folder = Folder::new();
+    open(&folder).add(text("one"), app("Notes"), real - 60).unwrap();
+    // The PC starts a year ahead.
+    let clock = Hands::default();
+    clock.set(real + 365 * DAY);
+    let (engine, woken) = engine_by(&clock, &folder, &Memory::default());
+    copied(&engine, &woken, "two");
+    engine.ask(Job::Tidy);
+    done(&woken);
+    clock.pass(60);
+    copied(&engine, &woken, "three");
+    assert_eq!(with(&engine, |keeper| lines(keeper)), ["three", "two", "one"]);
+    // It's put right, and so is what was copied by it. Then it's believed, and what's a month old goes.
+    clock.set(real);
+    engine.ask(Job::Tidy);
+    done(&woken);
+    assert_eq!(with(&engine, |keeper| keeper.clips().iter().map(|clip| (clip.at, clip.fresh)).collect::<Vec<_>>()), [(real, real), (real - 60, real - 60), (real - 60, real - 60)]);
+    clock.pass(30 * DAY - 60);
+    engine.ask(Job::Tidy);
+    done(&woken);
+    assert_eq!(with(&engine, |keeper| lines(keeper)), ["three"]);
+    // Changed again while it runs.
+    clock.set(real + 700 * DAY);
+    copied(&engine, &woken, "four");
+    assert_eq!(with(&engine, |keeper| lines(keeper)), ["four", "three"]);
+    clock.pass(600);
+    copied(&engine, &woken, "five");
+    assert_eq!(with(&engine, |keeper| lines(keeper)), ["five", "four"], "by now it's meant");
+}
+
+#[test]
+fn what_is_copied_by_a_clock_that_is_years_behind_stays() {
+    let real = clips::engine::now();
+    let folder = Folder::new();
+    let clock = Hands::default();
+    clock.set(real - 3000 * DAY);
+    let (engine, woken) = engine_by(&clock, &folder, &Memory::default());
+    copied(&engine, &woken, "one");
+    clock.pass(30);
+    clock.set(real);
+    engine.ask(Job::Tidy);
+    done(&woken);
+    clock.pass(3600 * 24);
+    copied(&engine, &woken, "two");
+    assert_eq!(with(&engine, |keeper| lines(keeper)), ["two", "one"]);
+}
+
 fn done(woken: &std::sync::mpsc::Receiver<()>) {
     woken.recv_timeout(Duration::from_secs(20)).expect("nothing happened");
 }
@@ -541,7 +680,7 @@ fn a_picture_goes_there_and_back_and_trouble_is_told() {
     board.0.lock().unwrap().busy = true;
     engine.ask(Job::Copy(id, None));
     done(&woken);
-    assert!(engine.trouble.lock().unwrap().is_some());
+    assert!(engine.aloud.lock().unwrap().is_some());
 }
 
 #[test]
@@ -550,7 +689,10 @@ fn what_cannot_be_tidied_is_not_tried_all_the_time() {
     open(&folder).add(text("old"), app("Notes"), clips::engine::now() - 31 * DAY).unwrap();
     let way = folder.0.join("clips.dat.tmp");
     fs::create_dir(&way).unwrap();
-    let (engine, woken) = engine(&folder, &board);
+    let clock = Hands::default();
+    let (engine, woken) = engine_by(&clock, &folder, &board);
+    clock.pass(600);
+    engine.ask(Job::Tidy);
     done(&woken);
     assert!(engine.trouble.lock().unwrap().take().is_some());
     assert!(woken.recv_timeout(Duration::from_secs(5)).is_err(), "it goes on and on");
@@ -593,6 +735,105 @@ fn a_broken_history_takes_nothing_until_it_is_mended() {
     assert_eq!(fs::read(vault::file(&folder.0)).unwrap(), b"nonsense");
     engine.repair(true, &Prefs::default()).unwrap();
     assert_eq!(with(&engine, |keeper| lines(keeper)), ["one"]);
+}
+
+/// Not ready to open a key until it's told to be.
+struct Late(Arc<AtomicBool>);
+
+impl Guard for Late {
+    fn lock(&self, key: &[u8]) -> Result<Vec<u8>, String> {
+        Pretend(1).lock(key)
+    }
+    fn unlock(&self, locked: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        if self.0.load(Relaxed) { Pretend(1).unlock(locked) } else { Err("not yet".into()) }
+    }
+}
+
+fn state_of(engine: &Engine) -> Result<Vec<String>, Broken> {
+    match &*engine.state.lock().unwrap() {
+        State::Open(keeper) => Ok(lines(keeper)),
+        State::Broken(why, _) => Err(why.clone()),
+    }
+}
+
+/// An engine that couldn't open its history at the start, and what lets it.
+fn held_up(folder: &Folder, what: &str, prefs: &Prefs) -> (Engine, std::sync::mpsc::Receiver<()>, impl FnOnce() + use<>) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut keeper = open(folder);
+    keeper.add(text("one"), app("Notes"), clips::engine::now()).unwrap();
+    drop(keeper);
+    let ready = Arc::new(AtomicBool::new(what != "key"));
+    let held = (what != "key").then(|| fs::OpenOptions::new().read(true).share_mode(if what == "in use" { 7 } else { 0 }).open(folder.0.join(what)).unwrap());
+    let (send, woken) = std::sync::mpsc::channel();
+    let engine = Engine::start(folder.0.clone(), prefs, Box::new(Late(ready.clone())), Box::new(Memory::default()), move || {
+        let _ = send.send(());
+    });
+    assert!(state_of(&engine).unwrap_err().may_pass(), "{what}");
+    (engine, woken, move || {
+        drop(held);
+        ready.store(true, Relaxed);
+    })
+}
+
+#[test]
+fn a_history_that_is_held_up_at_the_start_is_tried_again() {
+    for what in ["in use", "clips.dat", "key"] {
+        let folder = Folder::new();
+        let (engine, woken, let_it) = held_up(&folder, what, &Prefs::default());
+        let_it();
+        // By itself, and nothing that's copied before that is lost.
+        if what == "key" {
+            done(&woken);
+        } else {
+            engine.ask(Job::New(Taken { raw: Raw::Text("two".into()), source: app("Notes") }));
+            done(&woken);
+        }
+        assert_eq!(state_of(&engine), Ok(if what == "key" { vec!["one".to_owned()] } else { vec!["two".into(), "one".into()] }), "{what}");
+    }
+}
+
+#[test]
+fn starting_new_does_not_put_a_good_history_aside() {
+    let folder = Folder::new();
+    let (engine, _woken, let_it) = held_up(&folder, "key", &Prefs::default());
+    let_it();
+    engine.repair(false, &Prefs::default()).unwrap();
+    assert_eq!(state_of(&engine), Ok(vec!["one".into()]));
+    assert!(!vault::aside(&folder.0).exists());
+}
+
+#[test]
+fn a_history_that_opens_late_is_still_cleared_if_that_was_chosen() {
+    let folder = Folder::new();
+    let (engine, woken, let_it) = held_up(&folder, "in use", &Prefs { clear_after: true, ..Prefs::default() });
+    let_it();
+    engine.ask(Job::New(Taken { raw: Raw::Text("two".into()), source: app("Notes") }));
+    done(&woken);
+    assert_eq!(state_of(&engine), Ok(vec!["two".into()]));
+    // Only once: what a new version gave back is from this time.
+    engine.let_go();
+    engine.take_back(&Prefs { clear_after: true, ..Prefs::default() });
+    done(&woken);
+    assert_eq!(state_of(&engine), Ok(vec!["two".into()]));
+}
+
+#[test]
+fn a_history_that_was_let_go_is_not_taken_back_by_itself() {
+    let (folder, board) = (Folder::new(), Memory::default());
+    let (engine, woken) = engine(&folder, &board);
+    let stays = |how: &str| {
+        engine.ask(Job::New(Taken { raw: Raw::Text("two".into()), source: app("Notes") }));
+        done(&woken);
+        assert_eq!(state_of(&engine), Err(Broken::LetGo), "{how}");
+        drop(open(&folder));
+    };
+    engine.let_go();
+    stays("for a new version");
+    engine.take_back(&Prefs::default());
+    done(&woken);
+    assert_eq!(state_of(&engine), Ok(vec![]));
+    Engine::last_clear(&engine.state);
+    stays("at the end");
 }
 
 #[test]
@@ -747,6 +988,26 @@ fn clearing_at_the_end_leaves_only_pinned_ones() {
 }
 
 #[test]
+fn what_is_copied_just_before_the_end_is_still_kept() {
+    let (folder, board) = (Folder::new(), Memory::default());
+    let (engine, _woken) = engine(&folder, &board);
+    let own = |n: u32| RgbaImage::from_fn(900, 700, |x, y| Rgba([(x * 37 + y * 91) as u8, (x * y) as u8, (x ^ y) as u8, n as u8]));
+    for n in 1..4 {
+        engine.ask(Job::New(Taken { raw: Raw::Dib(shapes::dib_v5(&own(n)).into()), source: app("Paint") }));
+    }
+    let copied = |engine: &Engine| with(engine, |keeper| keeper.clips().len());
+    Engine::finish(&engine.jobs, &engine.state, false);
+    assert_eq!(copied(&engine), 3);
+    // Nothing comes after it, and nobody waits for that.
+    engine.ask(Job::Tidy);
+    let start = std::time::Instant::now();
+    Engine::finish(&engine.jobs, &engine.state, true);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(engine);
+    assert!(open(&folder).clips().is_empty(), "cleared");
+}
+
+#[test]
 fn pictures_over_the_largest_size_are_left_out() {
     let (folder, board) = (Folder::new(), Memory::default());
     let (engine, woken) = engine(&folder, &board);
@@ -769,9 +1030,10 @@ fn settings_of_0_2_0_carry_over_and_the_new_ones_start_quiet() {
     fs::write(folder.0.join("settings.json"), old).unwrap();
     let prefs = Prefs::load(&folder.0);
     assert!(prefs.sounds && !prefs.sound_new && prefs.volume == 60);
-    // Everything else is as it was: written out again, only the two new ones are added.
+    // Everything else is as it was: written out again, only the new ones are added.
     prefs.save(&folder.0).unwrap();
     let mut now: serde_json::Value = serde_json::from_slice(&fs::read(folder.0.join("settings.json")).unwrap()).unwrap();
+    assert!(now.as_object_mut().unwrap().remove("clear_restart") == Some(false.into()));
     assert!(now.as_object_mut().unwrap().remove("volume").is_some() && now.as_object_mut().unwrap().remove("sound_new").is_some());
     assert_eq!(now, serde_json::from_str::<serde_json::Value>(old).unwrap());
     fs::write(folder.0.join("settings.json"), old.replace("\"sounds\":true", "\"sounds\":true,\"volume\":250")).unwrap();
@@ -797,4 +1059,83 @@ fn sounds_as_files() {
     for which in clips::sounds::Sound::ALL {
         fs::write(folder.join(format!("{which:?}.wav")), clips::sounds::wav(which, 60)).unwrap();
     }
+}
+
+/// A made-up time since signing in.
+#[derive(Clone, Default)]
+struct Since(Arc<AtomicBool>);
+
+impl clips::engine::Session for Since {
+    fn is_new(&self) -> bool {
+        !self.0.load(Relaxed)
+    }
+    fn seen(&self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+#[test]
+fn after_a_restart_only_pinned_ones_are_left_if_that_was_chosen() {
+    let folder = Folder::new();
+    let restart = Prefs { clear_restart: true, ..Prefs::default() };
+    let fill = || {
+        let mut keeper = open(&folder);
+        let first = keeper.add(text("pinned"), app("Notes"), clips::engine::now()).unwrap();
+        keeper.pin(&first, true, T).unwrap();
+        keeper.add(text("secret plan"), app("Notes"), clips::engine::now()).unwrap();
+    };
+    let start = |since: &Since, prefs: &Prefs| Engine::start_in(Box::new(since.clone()), folder.0.clone(), prefs, Box::new(Pretend(1)), Box::new(Memory::default()), || {});
+    let left = |engine: &Engine| state_of(engine).unwrap().len();
+    // Not chosen: a restart changes nothing.
+    fill();
+    let day = Since::default();
+    assert_eq!(left(&start(&day, &Prefs::default())), 2);
+    // Chosen on the same day: quitting and starting Clips again, or a new version of it, isn't a restart.
+    assert_eq!(left(&start(&day, &restart)), 2);
+    let next = Since::default();
+    assert_eq!(left(&start(&next, &restart)), 1);
+    fill();
+    assert_eq!(left(&start(&next, &restart)), 2, "once is enough");
+    // The settings couldn't be read at first. Then nothing goes until they have been.
+    let late = Since::default();
+    let engine = start(&late, &Prefs::not_yet());
+    assert_eq!(left(&engine), 2);
+    engine.follow(&restart);
+    engine.begin().unwrap();
+    assert_eq!(left(&engine), 1);
+    engine.ask(Job::New(Taken { raw: Raw::Text("new".into()), source: app("Notes") }));
+    drop(engine);
+}
+
+#[test]
+fn windows_forgets_the_session_itself() {
+    use clips::engine::Session;
+    let one = clips::win::Session(r"Software\Clips test, until signing out");
+    one.seen();
+    one.seen();
+    assert!(!one.is_new());
+    assert!(clips::win::Session(r"Software\Clips test that nobody made").is_new());
+}
+
+#[test]
+fn copies_that_cannot_be_kept_are_told_of_once() {
+    let folder = Folder::new();
+    drop(open(&folder).add(text("one"), app("Notes"), T).unwrap());
+    fs::write(vault::file(&folder.0), "nonsense").unwrap();
+    let (engine, woken) = engine(&folder, &Memory::default());
+    assert!(engine.aloud.lock().unwrap().is_none(), "nothing was lost yet");
+    let copy = || {
+        engine.ask(Job::New(Taken { raw: Raw::Text("two".into()), source: app("Notes") }));
+        done(&woken);
+        engine.aloud.lock().unwrap().take()
+    };
+    assert_eq!(copy(), Some(("New copies aren’t kept", "The history is damaged".to_owned())));
+    assert_eq!(copy(), None);
+    // Held up for a moment, or handed to a new version: nobody has to know.
+    let folder = Folder::new();
+    let (engine, woken, let_it) = held_up(&folder, "in use", &Prefs::default());
+    engine.ask(Job::New(Taken { raw: Raw::Text("two".into()), source: app("Notes") }));
+    done(&woken);
+    assert!(engine.aloud.lock().unwrap().is_none());
+    let_it();
 }

@@ -17,6 +17,7 @@ use clips::{
 };
 use eframe::egui::{self, Color32, CornerRadius, Id, Key, Pos2, Rect, TextureHandle, Vec2, emath::TSTransform, pos2, vec2};
 use popup::{
+    ending,
     look::{self, BLUE, QUIET, ROOM, TEXT, WIDTH, bold, medium, white},
     motion, notice,
     platform::{self, Event, Front, Origin, Picture, Window},
@@ -112,6 +113,8 @@ pub struct App {
     /// When the icon was last put on the bar again after a copy, and what does it.
     checked: Option<Instant>,
     check: fn(),
+    /// A message from Windows.
+    tell: fn(String, String),
     broken: Option<Broken>,
     /// How high the list is. Decided when the popup opens, so that nothing moves while someone's typing.
     high: f32,
@@ -192,6 +195,9 @@ impl App {
         let waker = cc.egui_ctx.clone();
         // The demo's clipboard is as made up as its copies.
         let board: Box<dyn Board> = if demo { Box::new(Memory::default()) } else { Box::new(win::Real) };
+        #[cfg(not(feature = "demo"))]
+        let engine = Engine::start_in(Box::new(win::Session(r"Software\Clips, until signing out")), folder, &prefs, Box::new(win::Dpapi) as Box<dyn Guard>, board, move || waker.request_repaint());
+        #[cfg(feature = "demo")]
         let engine = Engine::start(folder, &prefs, Box::new(win::Dpapi) as Box<dyn Guard>, board, move || waker.request_repaint());
         if !demo && !win::watch(engine.jobs.clone(), engine.rules.clone()) {
             *engine.trouble.lock().unwrap() = Some("Windows won’t report new copies".into());
@@ -212,12 +218,8 @@ impl App {
             app.pretend();
             app.keep(demo::fill);
         }
-        let (state, clear) = (app.engine.state.clone(), app.clear_after.clone());
-        platform::at_last(move || {
-            if clear.load(Relaxed) {
-                Engine::last_clear(&state);
-            }
-        });
+        let (jobs, state, clear) = (app.engine.jobs.clone(), app.engine.state.clone(), app.clear_after.clone());
+        ending::at_last(move || Engine::finish(&jobs, &state, clear.load(Relaxed)));
         app.use_prefs();
         app.read_again();
         if quietly {
@@ -259,6 +261,10 @@ impl App {
             heard: 0,
             checked: None,
             check: platform::check_icon,
+            tell: |title, text| {
+                let size = 64;
+                platform::notify(Picture { size, dots: drawing::dots(&drawing::sheets(), size, 0.86, 2.0, [0x3F, 0x82, 0xEE]) }, title, text);
+            },
             broken: None,
             high: 0.0,
             scroll: 0.0,
@@ -379,10 +385,8 @@ impl App {
             platform::set_anchor(self.prefs.anchor);
         }
         self.use_prefs();
-        // What the start would have done.
-        if self.prefs.clear_after {
-            let now = (self.clock)();
-            self.attempt(|keeper| keeper.clear(false, now));
+        if let Err(why) = self.engine.begin() {
+            self.note = Some(why);
         }
         self.engine.ask(Job::Tidy);
     }
@@ -461,6 +465,16 @@ impl App {
         if self.checked.is_none_or(|at| at.elapsed() > Duration::from_secs(60)) {
             self.checked = Some(Instant::now());
             (self.check)();
+        }
+    }
+
+    /// Something went wrong that can't wait until the popup is opened the next time.
+    fn speak(&mut self) {
+        let Some((what, why)) = self.engine.aloud.lock().unwrap().take() else { return };
+        if self.closed || self.leaving || self.waiting {
+            (self.tell)(what.into(), why);
+        } else {
+            self.note = Some(why);
         }
     }
 
@@ -560,6 +574,10 @@ impl App {
         self.turn_to(ctx, page);
         self.refresh();
         self.settle_height();
+        if self.broken.is_some() {
+            // Whatever was in its way may be gone.
+            self.engine.ask(Job::Tidy);
+        }
     }
 
     fn turn_to(&mut self, ctx: &egui::Context, page: Page) {
@@ -588,7 +606,7 @@ impl App {
                 return;
             }
         };
-        self.broken = None;
+        let late = self.broken.take().is_some();
         // Taken from the list as it was drawn last, so that whatever is on its way goes on from there.
         let made = Made { version: keeper.version, search: self.search.clone(), filter: self.filter, pinned_top: self.prefs.pinned_top };
         if self.made.as_ref() == Some(&made) {
@@ -628,6 +646,9 @@ impl App {
             && let Some(at) = on
         {
             self.bring_into_view(at);
+        }
+        if late {
+            self.settle_height();
         }
     }
 
@@ -882,6 +903,7 @@ impl eframe::App for App {
         }
         self.take_events(ctx);
         self.hear_new();
+        self.speak();
         notice::tend(&self.updates, NAME, self.is_free());
         self.lend();
     }

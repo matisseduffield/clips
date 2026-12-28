@@ -2,7 +2,7 @@
 mod common;
 
 use clips::{
-    board::{Format, Fronts, LATELY, MOST_TEXT, Memory, Raw, Rules, Skip, Taken, Who, take},
+    board::{Around, Format, Fronts, LATELY, MOST_TEXT, Memory, Raw, Rules, Skip, Taken, Who, take, wait},
     clip::{Body, Source, ago, is_colour, is_link},
     shapes,
 };
@@ -105,6 +105,38 @@ fn someone_in_front_counts_for_a_while_after() {
     assert_eq!(fronts.lately(900_000 + LATELY, 0).len(), 2);
     assert_eq!(fronts.lately(900_001 + LATELY, 0), [notes()]);
     assert_eq!(fronts.lately(90_000_000, 0), [notes()], "whoever is there now always counts");
+}
+
+#[test]
+fn a_copy_that_can_only_be_looked_at_late_is_still_whose_it_was() {
+    let words = text("Hello");
+    let from = |lately: &[Who]| take(&mut board(&[(Format::Text, &words)], Who::Nobody), &Rules::default(), lately, ME).map(|taken| taken.source);
+    let browser = || Who::App(app("Browser"));
+    // Someone else has come to the front meanwhile, or Clips itself was opened.
+    let mut around = Around::default();
+    around.look(vec![notes()], notes());
+    assert_eq!(from(&around.look(vec![notes(), browser()], browser())), Ok(app("Notes")));
+    assert_eq!(from(&around.look(vec![browser(), Who::App(app("Clips"))], Who::App(app("Clips")))), Ok(app("Notes")));
+    assert_eq!(from(&around.look(vec![Who::Nobody], Who::Nobody)), Ok(app("Notes")));
+    // Whoever keeps secrets counts, before it and after it.
+    around.look(vec![], Who::App(app("Stash")));
+    assert_eq!(from(&around.look(vec![browser()], browser())), Err(Skip::Ignored));
+    let mut around = Around::default();
+    around.look(vec![Who::App(app("Stash")), notes()], notes());
+    assert_eq!(from(&around.look(vec![notes()], notes())), Err(Skip::Ignored), "it's too long ago for those that are in front, but not for this copy");
+    // It wasn't known whose it was.
+    let mut around = Around::default();
+    around.look(vec![], Who::Nobody);
+    assert_eq!(from(&around.look(vec![notes()], notes())), Err(Skip::Unsure));
+}
+
+#[test]
+fn a_busy_clipboard_is_waited_for_but_not_for_ever() {
+    let (mut gone, mut tries) = (40u64, 0);
+    while let Some(next) = wait(tries, gone) {
+        (gone, tries) = (gone + u64::from(next), tries + 1);
+    }
+    assert!((30_000..32_000).contains(&gone) && tries < 40, "{gone} ms, {tries} looks");
 }
 
 #[test]

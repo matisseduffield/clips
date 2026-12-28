@@ -43,7 +43,16 @@ pub enum Broken {
     Newer,
     /// Another copy of the program has it open.
     InUse,
+    /// Let go of on purpose, for a new version or the end of the program.
+    LetGo,
     Io(String),
+}
+
+impl Broken {
+    /// Whether it may be over in a while: something held on to the files, or Windows wasn't ready to open the key yet.
+    pub fn may_pass(&self) -> bool {
+        matches!(self, Self::Key | Self::InUse | Self::Io(_))
+    }
 }
 
 impl fmt::Display for Broken {
@@ -52,7 +61,7 @@ impl fmt::Display for Broken {
             Self::Damaged { .. } => f.write_str("The history is damaged"),
             Self::Key => f.write_str("Windows can’t unlock the history"),
             Self::Newer => f.write_str("The history is from a newer version"),
-            Self::InUse => f.write_str("The history is already open"),
+            Self::InUse | Self::LetGo => f.write_str("The history is already open"),
             Self::Io(why) => write!(f, "The history couldn’t be read: {why}"),
         }
     }
@@ -190,6 +199,11 @@ pub fn open(folder: &Path, guard: &dyn Guard) -> Result<(Contents, Vault), Broke
     }
 }
 
+/// Whether another program has one of the files open that `open` needs. Looks once and doesn't wait.
+pub fn is_held(folder: &Path) -> bool {
+    [folder.join("in use"), file(folder)].iter().any(|path| disk::is_held(path))
+}
+
 /// A folder of its own in `set aside`, named after now.
 fn new_aside(folder: &Path, now: u64) -> Result<PathBuf, String> {
     let to = (now..).map(|at| aside(folder).join(at.to_string())).find(|to| !there(to)).expect("there's always a later second");
@@ -298,6 +312,20 @@ pub fn drop_picture(folder: &Path, id: &str) {
             done => done,
         });
     }
+}
+
+/// The list as it was before the last new version, which `renew` keeps in `previous`, and pieces of that from when the PC stopped at the
+/// wrong moment. They're only good until the new one has started, and still have what was deleted since.
+pub fn drop_previous(folder: &Path) -> io::Result<()> {
+    let before = folder.join("previous");
+    let mut done = Ok(());
+    for path in ["clips.dat", "clips latest.dat", "clips.dat.tmp", "clips latest.dat.tmp"].map(|name| before.join(name)).into_iter().chain(["clips.back", "clips latest.back"].map(|name| folder.join(name))) {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => done = Err(e),
+            _ => {}
+        }
+    }
+    done
 }
 
 /// Pictures that aren't on the list: one was deleted while something held on to its file, or the PC stopped at the wrong moment.

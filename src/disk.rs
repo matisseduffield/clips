@@ -16,6 +16,12 @@ pub fn patiently<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> 
     action()
 }
 
+/// Whether another program has it open just now. Looks once and doesn't wait.
+pub fn is_held(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    matches!(fs::OpenOptions::new().read(true).share_mode(0).open(path), Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+}
+
 /// Writes beside the target, flushes, checks, then swaps it in: a crash leaves the old file or the new one, never half of one.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let failed = |e: io::Error| format!("Couldn’t save: {e}");

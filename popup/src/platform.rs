@@ -110,8 +110,6 @@ static SPOT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 static AT_MOUSE: AtomicBool = AtomicBool::new(false);
 /// What was in front when keys opened it.
 static BEFORE: Mutex<Option<Front>> = Mutex::new(None);
-/// Has to be done before the program ends.
-static LAST: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
 /// It's fading away, and counts as closed.
 static LEAVING: AtomicBool = AtomicBool::new(false);
@@ -446,6 +444,10 @@ impl Window {
             let (x, y) = spot().unwrap_or((0, 0));
             let work = if moved { Screen::at(now.left, now.top, ROOM) } else { Screen::at(x, y, ROOM) }.work;
             let (w, h) = (size.0.min(work.right - work.left), size.1.min(work.bottom - work.top));
+            // As big as there's room for, so there's nothing to do with every frame.
+            if moved && (now.right - now.left, now.bottom - now.top) == (w, h) {
+                return;
+            }
             let (x, y) = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
             SetWindowPos(self.hwnd(), ptr::null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | if moved { SWP_NOMOVE } else { 0 });
         }
@@ -766,6 +768,11 @@ fn look(hwnd: HWND, shell: &Shell) {
 
 // ------------------------------------------------------------ the icon
 
+/// The popup was opened as its menu, and shows its main page now: the next click on the icon puts it away, as with any other.
+pub fn left_menu() {
+    MENU.store(false, Relaxed);
+}
+
 /// The icon was clicked: open above it (or below, for a bar along the top).
 fn clicked(shell: &Shell, menu: bool) {
     let window = shell.window;
@@ -891,7 +898,8 @@ pub fn quit_other() {
         let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
         PostMessageW(other, LEAVE, 0, 0);
         if !process.is_null() {
-            WaitForSingleObject(process, 5000);
+            // Most stop at once. One that's finishing something takes as long as that does.
+            WaitForSingleObject(process, 90_000);
             CloseHandle(process);
         }
     }
@@ -1145,7 +1153,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             hear_locking(hwnd);
             settle(hwnd);
         }
-        LEAVE => leave(),
+        LEAVE => crate::ending::asked(false),
+        // The PC is being shut down or someone signs out, and it wasn't called off. Once this is answered it can be over at any time.
+        WM_ENDSESSION if w != 0 => crate::ending::asked(true),
         // Colours may have changed, and those of the bar with them.
         WM_SETTINGCHANGE => turn(hwnd),
         // Only the app itself decides when the icon goes.
@@ -1197,11 +1207,6 @@ pub fn start_shell(window: Window, tell: impl Fn(Event) + Send + Sync + 'static)
         }
     });
     let _ = receive.recv();
-}
-
-/// Is done before the program ends, however it's asked to.
-pub fn at_last(what: impl Fn() + Send + Sync + 'static) {
-    let _ = LAST.set(Box::new(what));
 }
 
 /// Whether the icon has a dot, for a new version.
@@ -1277,11 +1282,18 @@ pub fn play_through(file: &[u8]) -> bool {
     unsafe { PlaySoundW(file.as_ptr().cast(), ptr::null_mut(), SND_MEMORY | SND_SYNC | SND_NODEFAULT) != 0 }
 }
 
+/// Waits, and still answers what's sent to this thread's windows meanwhile, as others may be waiting for that. Nothing new is begun.
+pub(crate) fn answer_until(done: impl Fn() -> bool) {
+    while !done() {
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_NOREMOVE | QS_SENDMESSAGE << 16) };
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Takes the icon off the bar and stops. Everything worth keeping has been saved by then.
 pub fn leave() -> ! {
-    if let Some(last) = LAST.get() {
-        last();
-    }
+    crate::ending::last_words();
     crate::careful::forget_at_last();
     if !tray_window().is_null() {
         unsafe { Shell_NotifyIconW(NIM_DELETE, &entry(tray_window())) };
@@ -1327,10 +1339,17 @@ fn remove_value(key: &str) -> u32 {
     unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name()).as_ptr()) }
 }
 
+/// Whether this entry starts that program. The same file can be written in several ways: with a short name, or through a link or
+/// another drive, and Windows tells a program the one it was started by.
+fn starts(entry: &str, exe: &Path) -> bool {
+    let Some((there, then)) = entry.strip_prefix('"').and_then(|rest| rest.split_once('"')) else { return false };
+    let same = || Some(std::fs::canonicalize(there).ok()? == std::fs::canonicalize(exe).ok()?);
+    then.eq_ignore_ascii_case(QUIETLY) && (there.eq_ignore_ascii_case(&exe.to_string_lossy()) || same().unwrap_or(false))
+}
+
 /// True only if Windows really will start this copy of the program.
 pub fn starts_with_windows() -> bool {
-    let ours = run_command().unwrap_or_default();
-    run_entry().is_some_and(|entry| entry.eq_ignore_ascii_case(&ours)) && !switched_off()
+    run_entry().zip(std::env::current_exe().ok()).is_some_and(|(entry, exe)| starts(&entry, &exe)) && !switched_off()
 }
 
 pub fn set_starts_with_windows(on: bool) -> Result<(), String> {
@@ -1401,6 +1420,64 @@ mod tests {
     fn watched(all: impl IntoIterator<Item = Sight>) -> Option<(usize, Verdict)> {
         let mut watch = Watch { began: 0, since: None, front: 0, down: true };
         all.into_iter().enumerate().map(|(at, sight)| (at, watch.look(Sight { now: at as u64 * 30, ..sight }))).find(|(_, verdict)| *verdict != Verdict::Stay)
+    }
+
+    /// This test is also the programs in it, when it's started with a word for what they do.
+    #[test]
+    fn whoever_is_asked_to_stop_finishes_first() {
+        const WHAT: &str = "POPUP_TEST_OF_LEAVING";
+        let this = "platform::tests::whoever_is_asked_to_stop_finishes_first";
+        if let Ok(what) = std::env::var(WHAT) {
+            let (does, file) = what.split_once(' ').unwrap();
+            call_it("PopupTestOfLeaving");
+            if does == "asks" {
+                return quit_other();
+            }
+            let file = PathBuf::from(file);
+            let then = move |more: &str| std::fs::write(&file, std::fs::read_to_string(&file).unwrap_or_default() + more).unwrap();
+            let (first, last, halfway) = (then.clone(), then.clone(), then);
+            crate::ending::before_leaving(move || {
+                std::thread::sleep(Duration::from_millis(700));
+                first("first ");
+            });
+            crate::ending::at_last(move || last("last"));
+            let under_way = crate::ending::under_way().unwrap();
+            start_shell(Window(0), |_| {});
+            while crate::ending::under_way().is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // It's to stop, but this isn't over yet.
+            std::thread::sleep(Duration::from_millis(300));
+            halfway("whole ");
+            drop(under_way);
+            panic!("it went on");
+        }
+        let file = std::env::temp_dir().join(format!("popup-leaving-{}", std::process::id()));
+        let run = |does: &str| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", this]).env(WHAT, format!("{does} {}", file.display())).stdout(std::process::Stdio::null()).spawn().unwrap()
+        };
+        for by_windows in [false, true] {
+            let mut app = run("works");
+            let class = wide("PopupTestOfLeavingTray");
+            let window = (0..500).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                Some(unsafe { FindWindowW(class.as_ptr(), ptr::null()) }).filter(|window| !window.is_null())
+            });
+            if by_windows {
+                // Only asked whether it may, and then it doesn't happen after all.
+                unsafe { SendMessageW(window.unwrap(), WM_ENDSESSION, 0, 0) };
+                assert!(app.try_wait().unwrap().is_none());
+                unsafe { SendMessageW(window.unwrap(), WM_ENDSESSION, 1, 0) };
+            } else {
+                window.unwrap();
+                assert!(run("asks").wait().unwrap().success());
+            }
+            // Whoever asked has waited for it.
+            assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "first whole last", "{by_windows}");
+            assert!(app.wait().unwrap().success());
+            std::fs::remove_file(&file).unwrap();
+        }
     }
 
     #[test]
@@ -1570,6 +1647,35 @@ mod tests {
                 assert_eq!(heir(OURS, in_front, before, Some(plain(6, 60)), desktop), None, "{in_front} is in front");
             }
         }
+    }
+
+    #[test]
+    fn the_same_program_is_known_however_its_path_is_written() {
+        let folder = std::env::temp_dir().join(format!("popup-starts-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("inside")).unwrap();
+        let (exe, other) = (folder.join("Made up.exe"), folder.join("inside").join("Made up.exe"));
+        for file in [&exe, &other] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let entry = |path: &Path| format!("\"{}\"{QUIETLY}", path.display());
+        let around = folder.join("inside").join("..").join("Made up.exe");
+        let answers = [
+            starts(&entry(&exe), &exe),
+            starts(&entry(&exe).to_uppercase(), &exe),
+            starts(&entry(&around), &exe),
+            starts(&entry(&exe), &around),
+            // Another copy, one that's gone, and one that would open its window.
+            starts(&entry(&other), &exe),
+            starts(&entry(&folder.join("gone.exe")), &exe),
+            starts(&format!("\"{}\"", exe.display()), &exe),
+            starts("", &exe),
+        ];
+        // Also when it can't be found out.
+        let gone = Path::new("Z:\\nowhere\\Made up.exe");
+        let by_words = starts(&entry(gone), gone);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(answers, [true, true, true, true, false, false, false, false]);
+        assert!(by_words);
     }
 
     #[test]
@@ -1803,6 +1909,71 @@ mod tests {
         assert_eq!(MINIMISED.load(Relaxed), 0);
     }
 
+    #[test]
+    fn settings_that_are_bigger_than_the_screen_are_only_placed_once() {
+        static PLACED: AtomicIsize = AtomicIsize::new(0);
+        unsafe extern "system" fn count(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+            if message == WM_WINDOWPOSCHANGING {
+                PLACED.fetch_add(1, Relaxed);
+            }
+            unsafe { DefSubclassProc(hwnd, message, w, l) }
+        }
+        let _one = ONE.lock().unwrap();
+        // It's never shown.
+        let hwnd = unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), ptr::null(), WS_POPUP, 40, 40, 90, 60, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null()) };
+        if hwnd.is_null() {
+            // No screen here.
+            return;
+        }
+        let window = Window(hwnd as isize);
+        window.centre((20_000, 20_000));
+        unsafe { SetWindowSubclass(hwnd, Some(count), 2, 0) };
+        for _ in 0..5 {
+            window.centre((20_000, 20_000));
+        }
+        assert_eq!(PLACED.load(Relaxed), 0);
+        // Another size still counts.
+        window.centre((300, 200));
+        let mut now: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(hwnd, &mut now) };
+        assert_eq!((now.right - now.left, now.bottom - now.top), (300, 200));
+        unsafe { DestroyWindow(hwnd) };
+        CENTRED.store(false, Relaxed);
+    }
+
+    /// Ends itself, as if the PC was shut down. What it's told last is written to a file.
+    #[test]
+    #[ignore = "only for the next one"]
+    fn a_program_at_the_end() {
+        let file = std::env::var_os("POPUP_TEST_LAST").unwrap();
+        crate::ending::at_last(move || {
+            let before = std::fs::read_to_string(&file).unwrap_or_default();
+            std::fs::write(&file, before + "done").unwrap();
+        });
+        let hwnd = icon_window();
+        // Called off, so it goes on.
+        unsafe { tray_proc(hwnd, WM_QUERYENDSESSION, 0, 0) };
+        unsafe { tray_proc(hwnd, WM_ENDSESSION, 0, 0) };
+        std::fs::write(std::env::var_os("POPUP_TEST_LAST").unwrap(), "still there, ").unwrap();
+        unsafe { tray_proc(hwnd, WM_ENDSESSION, 1, 0) };
+        panic!("it went on");
+    }
+
+    #[test]
+    fn shutting_down_the_pc_is_an_end_too() {
+        let file = std::env::temp_dir().join(format!("popup-last-{}", std::process::id()));
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "platform::tests::a_program_at_the_end"])
+            .env("POPUP_TEST_LAST", &file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let said = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!((said.as_str(), ended.code()), ("still there, done", Some(0)));
+    }
+
     /// The other program in the next test. It ends when that one says so, or is gone.
     #[test]
     #[ignore = "only for the next one"]
@@ -1848,7 +2019,8 @@ mod tests {
     #[test]
     fn a_new_version_can_start_while_this_one_steps_aside() {
         call_it("PopupTestOfStarting");
-        let _turn = STARTING.lock();
+        // While it's aside no icon is put on the bar, which other tests wait for.
+        let _turns = (ONE.lock(), STARTING.lock());
         assert!(first_instance(true));
         assert!(!first_instance(true), "there's one");
         step_aside();

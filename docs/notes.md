@@ -14,11 +14,15 @@ A searchable history of what's been copied, in a popup above the taskbar. Works 
 
 ## What's never kept
 
-Anything marked as private by the program it came from, anything from Stash or Swap (or copied while one of them is in front, or was within the last two seconds, or up to 30 if that's chosen), and anything from an app on the ignore list.
+Anything marked as private by the program it came from, anything from Stash or Swap (or copied while one of them is in front, or was within the last two seconds, or up to 30 if that's chosen), and anything from an app on the ignore list. If another program is using the clipboard, a copy is waited for, up to half a minute (`wait` in `src/board.rs`), and everyone who was in front until then counts.
 
 ## Limits
 
-500 copies and 30 days unless something else is chosen, 8 MB of text, 256 MB of images. Pinned copies stay. A damaged history is put aside, never written over. Nor are the settings: if something holds on to their file at the start, nothing is kept and nothing goes until they've been read, which is tried every five seconds (`read_again` in `src/app.rs`).
+500 copies and 30 days unless something else is chosen, 8 MB of text, 256 MB of images. Pinned copies stay. Nothing goes because of its age until the clock has been steady for ten minutes, as a PC may start with a wrong one (`src/clock.rs`). A damaged history is put aside, never written over. Nor are the settings: if something holds on to their file at the start, nothing is kept and nothing goes until they've been read, which is tried every five seconds (`read_again` in `src/app.rs`). A history that something holds on to, or whose key Windows won't open yet, is tried again as well: after five seconds, then less and less often, and whenever something is copied or the popup opens (`open_late` in `src/engine.rs`).
+
+At the end, also when the PC is shut down, whatever was copied just now is still kept, for which it takes up to three seconds, and "Clear by itself: When I quit" is done (`finish` in `src/engine.rs`). "After a restart" is done at the first start since someone signed in. Windows forgets the mark for that by itself (`Session` in `src/win.rs`); the time the PC has been on says nothing, as an ordinary shutdown doesn't start it over.
+
+If a copy can't be kept, or a pick doesn't reach the clipboard, one message from Windows says so at once (`aloud` in `src/engine.rs`).
 
 Files are in `%APPDATA%\Clips`: `clips.dat`, `clips latest.dat` (the save before), `pictures`, `set aside`, and `settings.json`.
 
@@ -104,7 +108,8 @@ address, as with any download, and nothing else.
   half of the key is `KEYS` in `renew/src/lib.rs`. The other half is only on the PC that makes the releases, where Windows doesn't give
   it out. Another app's text, an older version, or a text or program with one bit changed is refused before anything is run. Windows'
   virus scanner sees it too.
-- The new program is put beside the old one, the settings are copied to `previous`, and the two change names. If the new one doesn't say
+- The new program is put beside the old one, the settings and the list are copied to `previous`, and the two change names. The list
+  goes from there as soon as anything is deleted from the real one. If the new one doesn't say
   within a minute that it has started, the old one and its files come back. Otherwise the old one stays as `Clips (previous).exe`.
 
 A release, on the PC with the key:

@@ -28,6 +28,7 @@ impl App {
             && option(ui, down.row(OPTION), "update", &offer, Tile::Get, End::Nothing)
         {
             self.updates.get();
+            popup::platform::left_menu();
             return self.turn_to(ui.ctx(), Page::News);
         }
         let paused = self.prefs.paused;
@@ -71,6 +72,7 @@ impl App {
             let (too, now) = (self.pinned_too, (self.clock)());
             self.attempt(|keeper| keeper.clear(too, now));
             self.sound(Sound::Delete);
+            popup::platform::left_menu();
             self.turn_to(ui.ctx(), Page::History);
             self.refresh();
             self.settle_height();

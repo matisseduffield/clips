@@ -3,6 +3,8 @@
 /// The clipboard, a made-up one, and which copies are left alone.
 pub mod board;
 pub mod clip;
+/// Whether what it says can be believed.
+pub mod clock;
 pub mod disk;
 pub mod drawing;
 pub mod engine;

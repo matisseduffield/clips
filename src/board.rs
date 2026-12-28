@@ -167,6 +167,36 @@ impl Fronts {
     }
 }
 
+/// Everyone who counts for one copy, however long it takes until it can be looked at.
+#[derive(Default)]
+pub struct Around {
+    all: Vec<Who>,
+    /// Who was in front when it was copied, as far as is known.
+    front: Option<Who>,
+}
+
+impl Around {
+    /// With every look. Whoever has counted once still does, and whoever comes later counts too, but it isn't their copy.
+    pub fn look(&mut self, lately: Vec<Who>, front: Who) -> Vec<Who> {
+        for who in lately.into_iter().chain([front.clone()]) {
+            if !self.all.contains(&who) {
+                self.all.push(who);
+            }
+        }
+        let first = self.front.get_or_insert(front).clone();
+        self.all.iter().filter(|who| **who != Who::Nobody).cloned().chain([first]).collect()
+    }
+}
+
+/// How many milliseconds to wait when another program is using the clipboard, after so many looks and this long after the copy. None
+/// if it's been too long.
+pub fn wait(tries: u32, gone: u64) -> Option<u32> {
+    match tries {
+        0..5 => Some(150),
+        _ => (gone < 30_000).then_some(1000),
+    }
+}
+
 /// Looks at who and what first. The copy itself is only read once it's sure that it may be. `lately` is who has been in front, and
 /// the last of them is there now. `me` is this program's own file.
 pub fn take(board: &mut dyn Board, rules: &Rules, lately: &[Who], me: &str) -> Result<Taken, Skip> {

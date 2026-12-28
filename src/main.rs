@@ -15,6 +15,9 @@ fn demo() -> bool {
     cfg!(feature = "demo")
 }
 
+#[global_allocator]
+static MEMORY: careful::Wiping = careful::Wiping(std::alloc::System);
+
 fn main() -> eframe::Result {
     let demo = demo();
     // Only the finished program listens to the real clipboard. One made for tests does nothing if it's started by mistake.

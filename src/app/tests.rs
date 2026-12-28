@@ -51,6 +51,8 @@ pub struct Screen {
     delay: Duration,
     pub paper: Paper,
     focused: bool,
+    /// The window is never bigger than this.
+    most: Vec2,
 }
 
 impl Screen {
@@ -80,7 +82,10 @@ impl Screen {
         let (send, done) = mpsc::channel();
         let board = Memory::default();
         let prefs = Prefs::default();
-        let engine = Engine::start(folder.clone(), &prefs, Box::new(Open), Box::new(board.clone()), move || {
+        // The PC has been on for a while already, so its clock is believed.
+        let on = Cell::new(0);
+        let clock = Box::new(move || (engine::now(), Duration::from_secs(on.replace(600))));
+        let engine = Engine::start_by(clock, folder.clone(), &prefs, Box::new(Open), Box::new(board.clone()), move || {
             let _ = send.send(());
         });
         let window = Window::of(&eframe::CreationContext::_new_kittest(ctx.clone()));
@@ -107,7 +112,7 @@ impl Screen {
             PASTED.fetch_add(1, Relaxed);
         };
         app.clock = || NOW;
-        let mut screen = Self { ctx, app, tell, board, done, folder, time: 0.0, texts: Vec::new(), ink: Rect::NOTHING, thin: Vec::new(), delay: Duration::MAX, paper: Paper::default(), focused: true };
+        let mut screen = Self { ctx, app, tell, board, done, folder, time: 0.0, texts: Vec::new(), ink: Rect::NOTHING, thin: Vec::new(), delay: Duration::MAX, paper: Paper::default(), focused: true, most: Vec2::INFINITY };
         screen.frame(Vec::new());
         screen.open(false);
         screen
@@ -138,7 +143,7 @@ impl Screen {
     }
 
     pub fn size(&self) -> Vec2 {
-        self.app.whole()
+        self.app.whole().min(self.most)
     }
 
     pub fn wait(&mut self, seconds: f32) {
@@ -251,7 +256,7 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         // The thread that keeps things may be holding a file for a moment longer.
-        *self.app.engine.state.lock().unwrap() = State::Broken(Broken::InUse, Box::new(Open));
+        *self.app.engine.state.lock().unwrap() = State::Broken(Broken::LetGo, Box::new(Open));
         let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
@@ -946,8 +951,10 @@ fn the_rest_of_privacy_works() {
     s.app.hide = |_, _| false;
     s.press("Hide from screenshots");
     assert!(saved(&s).hidden && s.has("Windows wouldn’t do that"), "it says it's off, and it isn't");
-    s.press("Clear when I quit");
-    assert!(saved(&s).clear_after && s.app.clear_after.load(Relaxed));
+    s.press("After a restart");
+    assert!(saved(&s).clear_restart && !saved(&s).clear_after && !s.app.clear_after.load(Relaxed));
+    s.press("When I quit");
+    assert!(saved(&s).clear_after && !saved(&s).clear_restart && s.app.clear_after.load(Relaxed));
     Engine::last_clear(&s.app.engine.state);
     let left = Keeper::open(&s.folder, Box::new(Open)).map_err(|(why, _)| why).unwrap();
     assert_eq!(left.clips().len(), 1);
@@ -1033,13 +1040,46 @@ fn a_damaged_history_says_so_and_goes_back() {
 }
 
 #[test]
-fn trouble_is_said_once() {
+fn a_history_that_was_held_up_is_there_the_next_time_it_opens() {
+    let held = std::rc::Rc::new(Cell::new(None));
+    let keep = held.clone();
+    let mut s = Screen::start(1.0, move |folder| {
+        let mut keeper = Keeper::open(folder, Box::new(Open)).map_err(|(why, _)| why).unwrap();
+        (0..6).for_each(|n| drop(keeper.add(New::Text(format!("Row {n}")), demo::source("Notes"), engine::now()).unwrap()));
+        drop(keeper);
+        keep.set(Some(std::fs::File::open(folder.join("in use")).unwrap()));
+    });
+    assert!(s.has("The history is already open"));
+    held.take();
+    while s.done.try_recv().is_ok() {}
+    s.open(false);
+    s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    s.wait(0.3);
+    assert!(s.has("Row 5") && s.has("Row 0"), "{:?}", s.words());
+    assert_eq!(s.app.high, 6.0 * OPTION);
+}
+
+#[test]
+fn a_pick_that_fails_is_said_at_once() {
+    thread_local! { static TOLD: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) }; }
     let mut s = Screen::full(1.0);
+    s.app.tell = |what, why| TOLD.with_borrow_mut(|told| told.push((what, why)));
     s.board.0.lock().unwrap().busy = true;
     s.click(row(0, 100.0));
     s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    s.wait(0.5);
+    s.app.speak();
+    s.app.speak();
+    assert_eq!(TOLD.take(), [("Nothing was copied".to_owned(), "Another app is using the clipboard".to_owned())]);
+    // With the popup open again by then, it's said there.
+    s.click(row(0, 100.0));
     s.open(false);
-    assert!(s.has("Another app is using"));
+    s.click(row(0, 100.0));
+    s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    s.open(false);
+    s.app.speak();
+    s.wait(0.1);
+    assert!(s.has("Another app is using") && TOLD.take().is_empty());
     s.press("OK");
     assert!(!s.has("Another app is using"));
 }
@@ -1174,6 +1214,34 @@ fn the_settings_stay_inside_and_never_cross() {
         },
         1.0,
     );
+}
+
+/// Full HD at 200%, with a taskbar.
+#[test]
+fn on_a_small_screen_all_of_the_settings_can_be_reached() {
+    let mut s = Screen::full(2.0);
+    s.most = vec2(960.0, 492.0);
+    s.app.prefs = Prefs { advanced: true, sounds: true, ..Prefs::default() };
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(settings::SETTINGS.x, 492.0));
+    for (section, last) in [(Section::General, "Reset settings"), (Section::History, "Remove extra spaces"), (Section::Privacy, "Skip after Stash"), (Section::About, "Files"), (Section::Privacy, "Skip after Stash")] {
+        s.settings(section);
+        for words in ["Quit", "About"] {
+            assert!(window.shrink(14.0).contains(s.at(words)), "{words} is cut off");
+        }
+        s.point(pos2(500.0, 300.0));
+        for _ in 0..10 {
+            s.wheel(-1.0);
+        }
+        s.wait(0.5);
+        assert!(s.has(last), "{last} can't be reached: {:?}", s.words());
+        for (text, rect) in &s.texts {
+            assert!(window.shrink(14.0).contains_rect(*rect), "{text} sticks out in {section:?}: {rect:?}");
+        }
+        assert!(window.contains_rect(s.ink), "{section:?}: {:?}", s.ink);
+    }
+    // What's pressed is what's there.
+    s.press("30 s");
+    assert_eq!(s.app.prefs.after, 30);
 }
 
 // ------------------------------------------------------------ how things move

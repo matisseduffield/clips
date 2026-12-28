@@ -1,7 +1,7 @@
 //! Windows' own clipboard, who copied, being told of copies, and the key that only this user can open.
 
 use crate::{
-    board::{self, Board, Format, Fronts, Held, Read, Rules, Skip, Who},
+    board::{self, Around, Board, Format, Fronts, Held, Read, Rules, Skip, Who},
     clip::Source,
     engine::Job,
     vault::Guard,
@@ -14,12 +14,12 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, LocalFree, SetLastError, WPARAM},
+    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, LocalFree, SetLastError, WPARAM},
     Globalization::{NormalizationD, NormalizeString},
     Graphics::{Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, Gdi::*},
     Security::Cryptography::*,
     Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
-    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::*, SystemInformation::GetTickCount64, Threading::*},
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::*, Registry::*, SystemInformation::GetTickCount64, Threading::*},
     UI::{Accessibility::*, WindowsAndMessaging::*},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -403,6 +403,35 @@ pub fn icon(path: &str) -> Option<image::RgbaImage> {
     }
 }
 
+/// How long the PC has been on, also while it was asleep.
+pub fn been_on() -> Duration {
+    Duration::from_millis(unsafe { GetTickCount64() })
+}
+
+/// A key that Windows itself forgets when someone signs out, restarts or shuts down. How long the PC has been on doesn't tell: shut down
+/// the usual way, Windows only sleeps, and goes on counting.
+pub struct Session(pub &'static str);
+
+impl crate::engine::Session for Session {
+    fn is_new(&self) -> bool {
+        let mut key = ptr::null_mut();
+        let there = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(self.0).as_ptr(), 0, KEY_READ, &mut key) };
+        if there == 0 {
+            unsafe { RegCloseKey(key) };
+        }
+        // If Windows won't say, it isn't: nothing goes unless it's sure.
+        there == ERROR_FILE_NOT_FOUND
+    }
+
+    fn seen(&self) {
+        let mut key = ptr::null_mut();
+        let made = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, wide(self.0).as_ptr(), 0, ptr::null(), REG_OPTION_VOLATILE, KEY_READ, ptr::null(), &mut key, ptr::null_mut()) };
+        if made == 0 {
+            unsafe { RegCloseKey(key) };
+        }
+    }
+}
+
 // ------------------------------------------------------------ hearing of copies
 
 struct Watch {
@@ -414,6 +443,8 @@ struct Watch {
     /// When the last change was heard of. Who was in front counts from then, however long it takes to get a look.
     at: u64,
     tries: u32,
+    /// Who counts for that change, and which one it is.
+    around: (u32, Around),
 }
 
 thread_local! {
@@ -425,7 +456,6 @@ thread_local! {
 const LOOK: usize = 1;
 /// Everyone in front has been heard of by then, and programs that write in several steps are done.
 const SOON: u32 = 40;
-const AGAIN: u32 = 150;
 
 /// Listens from now on, for as long as the program runs. What's on the clipboard already isn't looked at. Windows says when there's
 /// something, so nothing runs in between. False if Windows wouldn't have it: without knowing who's in front, nothing may be kept.
@@ -434,7 +464,7 @@ pub fn watch(jobs: SyncSender<Job>, rules: Arc<Mutex<Rules>>) -> bool {
     std::thread::spawn(move || unsafe {
         let me = std::env::current_exe().ok().and_then(|path| Some(path.file_name()?.to_string_lossy().to_lowercase())).unwrap_or_default();
         came(in_front());
-        WATCH.set(Some(Watch { jobs, rules, me, seen: GetClipboardSequenceNumber(), at: 0, tries: 0 }));
+        WATCH.set(Some(Watch { jobs, rules, me, seen: GetClipboardSequenceNumber(), at: 0, tries: 0, around: Default::default() }));
         let class = wide("ClipsListener");
         let mut kind: WNDCLASSW = std::mem::zeroed();
         kind.lpfnWndProc = Some(heard);
@@ -479,8 +509,8 @@ unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM
             unsafe { KillTimer(window, LOOK) };
             // Taken out meanwhile, as reading may let other messages in.
             let Some(mut watch) = WATCH.take() else { return 0 };
-            if watch.look() {
-                unsafe { SetTimer(window, LOOK, AGAIN, None) };
+            if let Some(wait) = watch.look() {
+                unsafe { SetTimer(window, LOOK, wait, None) };
             }
             WATCH.set(Some(watch));
         }
@@ -490,25 +520,28 @@ unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM
 }
 
 impl Watch {
-    /// True if it should be tried again in a while.
-    fn look(&mut self) -> bool {
+    /// If it should be tried again, in how many milliseconds.
+    fn look(&mut self) -> Option<u32> {
         let number = unsafe { GetClipboardSequenceNumber() };
         if number == self.seen {
-            return false;
+            return None;
         }
         let rules = self.rules.lock().unwrap().clone().at(crate::engine::now());
-        let mut lately = FRONTS.with_borrow_mut(|fronts| fronts.lately(self.at, rules.after));
+        let lately = FRONTS.with_borrow_mut(|fronts| fronts.lately(self.at, rules.after));
         let front = in_front();
         // For a moment in between two windows there's nobody.
         if front == Who::Nobody && self.tries < 5 {
             self.tries += 1;
-            return true;
+            return board::wait(self.tries - 1, 0);
         }
-        lately.push(front);
+        if self.around.0 != number {
+            self.around = (number, Around::default());
+        }
+        let lately = self.around.1.look(lately, front);
         match board::take(&mut Unchanged(number), &rules, &lately, &self.me) {
-            Err(Skip::Busy) if self.tries < 5 => {
+            Err(Skip::Busy) if let Some(wait) = board::wait(self.tries, unsafe { GetTickCount64() }.saturating_sub(self.at)) => {
                 self.tries += 1;
-                return true;
+                return Some(wait);
             }
             Ok(taken) => {
                 // If there's no room, something copies faster than anyone could read.
@@ -517,6 +550,6 @@ impl Watch {
             Err(_) => {}
         }
         self.seen = number;
-        false
+        None
     }
 }
