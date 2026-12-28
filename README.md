@@ -8,7 +8,7 @@
 - **Pin** what you use a lot. The rest goes after 30 days, or whenever you choose.
 - **Private.** The history is encrypted, and anything a password manager marks as private is never kept.
 
-<p align="center"><img src="docs/search.webp" width="33.33%" align="top" alt="Search: Just start typing"><img src="docs/links.webp" width="33.33%" align="top" alt="Links: The site stands out"><img src="docs/images.webp" width="33.33%" align="top" alt="Images: As pictures"><img src="docs/history.webp" width="100%" align="top" alt="You choose what stays: And for how long"></p>
+<p align="center"><img src="docs/moving.webp" width="100%" align="top" alt="Clips moving: everything you copied, found by typing"><img src="docs/search.webp" width="33.33%" align="top" alt="Search: Just start typing"><img src="docs/links.webp" width="33.33%" align="top" alt="Links: The site stands out"><img src="docs/images.webp" width="33.33%" align="top" alt="Images: As pictures"><img src="docs/history.webp" width="100%" align="top" alt="You choose what stays: And for how long"></p>
 
 Windows may warn the first time, because the program isn't signed: choose **More info**, then **Run anyway**.
 

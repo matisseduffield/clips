@@ -86,3 +86,5 @@ The copy for filming has made-up copies, its own name and files (in "Made-up cop
 Pictures of every state, without a window:
 
     CLIPS_PICTURES=<folder> cargo test --offline pictures -- --ignored
+
+In the moving picture on the page, the app's own code drew its windows, with made-up content. The desktop, pointer and captions were drawn around them, and some waits are shorter than in real life. It isn't a recording of a screen.
