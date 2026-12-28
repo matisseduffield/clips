@@ -9,7 +9,8 @@ impl App {
     pub(super) fn page_high(&self, page: Page) -> f32 {
         2.0 * MARGIN
             + match page {
-                Page::Menu => 5.0 * OPTION,
+                Page::Menu => (5.0 + f32::from(u8::from(notice::offer(&self.updates).is_some()))) * OPTION,
+                Page::News => notice::PAGE - 2.0 * MARGIN,
                 _ => HEADER + 24.0 + OPTION + MARGIN + BAR,
             }
     }
@@ -23,6 +24,12 @@ impl App {
     }
 
     fn menu(&mut self, ui: &egui::Ui, down: &mut Down) {
+        if let Some(offer) = notice::offer(&self.updates)
+            && option(ui, down.row(OPTION), "update", &offer, Tile::Get, End::Nothing)
+        {
+            self.updates.get();
+            return self.turn_to(ui.ctx(), Page::News);
+        }
         let paused = self.prefs.paused;
         let (words, tile) = if paused { ("Resume", Tile::Play) } else { ("Pause", Tile::Pause) };
         if option(ui, down.row(OPTION), "pause", words, tile, End::Nothing) {

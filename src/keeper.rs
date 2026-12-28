@@ -72,6 +72,11 @@ impl Keeper {
         }
     }
 
+    /// Someone else may have the files from now on. What unlocks them is still good for later.
+    pub fn let_go(self) -> Box<dyn Guard> {
+        self.guard
+    }
+
     /// The newest first.
     pub fn clips(&self) -> &[Clip] {
         &self.contents.clips

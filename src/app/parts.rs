@@ -172,6 +172,8 @@ pub enum Tile {
     Sliders,
     Windows,
     Power,
+    /// A new version.
+    Get,
 }
 
 impl Tile {
@@ -181,7 +183,7 @@ impl Tile {
             Self::Play => GREEN,
             Self::Bin | Self::Power => RED,
             Self::Sliders => VIOLET,
-            Self::Windows => BLUE,
+            Self::Windows | Self::Get => BLUE,
         }
     }
 
@@ -213,6 +215,11 @@ impl Tile {
                 for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                     painter.rect_filled(Rect::from_center_size(middle + 3.25 * vec2(x, y), Vec2::splat(5.5)), CornerRadius::same(1), ink);
                 }
+            }
+            Self::Get => {
+                stroke(&[(0.0, -5.6), (0.0, 1.6)], 1.75);
+                stroke(&[(-3.4, -1.2), (0.0, 2.2), (3.4, -1.2)], 1.75);
+                stroke(&[(-5.0, 5.6), (5.0, 5.6)], 1.75);
             }
             Self::Power => {
                 let centre = middle + vec2(0.0, 0.5);

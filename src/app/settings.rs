@@ -210,6 +210,9 @@ impl App {
             if section == Section::History && many > 0 {
                 write_to(painter, rect.right_center() - vec2(10.0, 0.0), &many.to_string(), medium(12.5), 40.0, QUIET);
             }
+            if section == Section::About {
+                notice::spot(painter, rect.right_center() - vec2(17.0, 0.0), motion::turn(&ctx, answer.id.with("spot"), self.updates.dot(), motion::QUICK));
+            }
             if answer.clicked() {
                 self.settings = Some(Settings { section, ignored: false, ask: None });
                 self.turn_page(&ctx);
@@ -609,27 +612,33 @@ impl App {
     fn about(&mut self, ui: &egui::Ui, room: Rect) {
         let painter = ui.painter();
         let middle = pos2(room.center().x, room.top() + 118.0);
-        let own = Rect::from_center_size(middle, Vec2::splat(88.0));
-        coloured(painter, own, 22.0, BLUE);
-        draw(painter, middle, Icon::Sheets, 50.0, 1.5, Color32::WHITE);
+        mark(painter, middle, 88.0);
         write_mid(painter, middle + vec2(0.0, 72.0), NAME, bold(22.0), 200.0, TEXT);
-        write_mid(painter, middle + vec2(0.0, 96.0), concat!("Version ", env!("CARGO_PKG_VERSION")), medium(13.0), 200.0, QUIET);
+        write_mid(painter, middle + vec2(0.0, 96.0), &format!("Version {VERSION}"), medium(13.0), 200.0, QUIET);
         let many = self.keep(|keeper| keeper.clips().len()).unwrap_or(0);
         let tiles = [
             (Icon::Sheets, BLUE, many.to_string(), if many == 1 { "Copy" } else { "Copies" }),
             (Icon::Lock, LEAF, "Encrypted".into(), "Only you can open it"),
-            (Icon::Offline, GREY, "Offline".into(), "Never goes online"),
+            (Icon::Shield, GREY, "Private".into(), "Stays on this PC"),
         ];
         let (top, wide) = (middle.y + 130.0, 148.0);
         let left = room.center().x - (3.0 * wide + 20.0) / 2.0;
-        for (at, (icon, colour, first, then)) in tiles.into_iter().enumerate() {
-            let rect = Rect::from_min_size(pos2(left + at as f32 * (wide + 10.0), top), vec2(wide, 104.0));
-            card(painter, rect);
-            badge(painter, rect.min + vec2(27.0, 27.0), icon, colour, 26.0);
-            write(painter, rect.min + vec2(14.0, 62.0), &first, bold(17.0), wide - 28.0, TEXT);
-            write(painter, rect.min + vec2(14.0, 83.0), then, medium(12.5), wide - 20.0, QUIET);
+        let line_at = |under: f32, high: f32| Rect::from_min_size(pos2(left, top + under), vec2(3.0 * wide + 20.0, high));
+        if notice::has_card(&self.updates) {
+            notice::card(ui, line_at(0.0, 104.0), &self.updates, NAME);
+        } else {
+            for (at, (icon, colour, first, then)) in tiles.into_iter().enumerate() {
+                let rect = Rect::from_min_size(pos2(left + at as f32 * (wide + 10.0), top), vec2(wide, 104.0));
+                card(painter, rect);
+                badge(painter, rect.min + vec2(27.0, 27.0), icon, colour, 26.0);
+                write(painter, rect.min + vec2(14.0, 62.0), &first, bold(17.0), wide - 28.0, TEXT);
+                write(painter, rect.min + vec2(14.0, 83.0), then, medium(12.5), wide - 20.0, QUIET);
+            }
         }
-        let rect = Rect::from_min_size(pos2(left, top + 114.0), vec2(3.0 * wide + 20.0, LINE));
+        if notice::switch(ui, line_at(114.0, notice::SWITCH), &self.updates) {
+            self.sound(Sound::Switch);
+        }
+        let rect = line_at(124.0 + notice::SWITCH, LINE);
         card(painter, rect);
         if line(ui, rect, &Line { icon: Icon::Folder, colour: ORANGE, words: "Files", end: End::More, below: false }).clicked() {
             careful::show_folder(&self.engine.folder);
@@ -694,6 +703,7 @@ impl App {
             }
             Ask::Reset { .. } => {
                 self.prefs = self.prefs.reset();
+                self.updates.turn(false);
                 platform::open_at_mouse(self.prefs.at_mouse);
                 self.set_keys(self.prefs.keys);
                 self.changed();
@@ -993,6 +1003,12 @@ fn hero_card(painter: &Painter, hero: Rect, colour: Color32, icon: Icon, first: 
     let left = pos2(tile.right() + 15.0, hero.center().y);
     write(painter, left - vec2(0.0, 10.5), first, bold(17.0), 160.0, TEXT);
     write(painter, left + vec2(0.0, 11.5), then, medium(13.0), 160.0, white(176));
+}
+
+/// The app's own logo, this big.
+pub(super) fn mark(painter: &Painter, at: Pos2, size: f32) {
+    coloured(painter, Rect::from_center_size(at, Vec2::splat(size)), size / 4.0, BLUE);
+    draw(painter, at, Icon::Sheets, size * 0.57, 1.5, Color32::WHITE);
 }
 
 /// A card lit up in this colour from one corner.

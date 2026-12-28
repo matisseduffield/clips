@@ -3,6 +3,7 @@
 use super::{pictures::Paper, *};
 use clips::{board::Format, clip::Clip, keeper::New, prefs::Height};
 use eframe::egui::{Event as E, PointerButton, RawInput, Shape};
+use renew::Stage;
 use settings::{Ask, Section};
 use std::{cell::Cell, path::PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -1700,4 +1701,154 @@ fn what_goes_wrong_is_said_in_full() {
         let wide = parts::cut(&painter, words, medium(13.0), f32::INFINITY, TEXT).size().x;
         assert!(wide <= room, "{words} is cut off: {wide} of {room}");
     }
+}
+
+/// A new version, as if it had been found.
+pub fn found(s: &Screen, stage: Stage) {
+    s.app.updates.pretend("9.8.7", &["Quicker search", "Bigger pictures"], stage);
+}
+
+#[test]
+fn a_new_version_is_told_about_on_the_corner() {
+    let mut s = Screen::full(1.0);
+    // Only the cursor in the search box moves.
+    s.wait(0.5);
+    let (words, size, rests) = (s.words().len(), s.size(), s.delay);
+    found(&s, Stage::Found);
+    s.wait(0.5);
+    // Only the badge: the popup keeps its size and its words.
+    assert_eq!((s.words().len(), s.size()), (words, size));
+    assert!(s.delay + Duration::from_millis(600) >= rests && s.delay > Duration::from_millis(17), "it rests: {:?}, before {rests:?}", s.delay);
+    // The half of it that's outside the popup counts as well, and doesn't close it.
+    let sheet = Rect::from_min_size(Pos2::ZERO, size).shrink(ROOM);
+    s.click(sheet.right_top() + vec2(2.0, -2.0));
+    s.wait(0.5);
+    assert_eq!(s.words(), ["Clips 9.8.7", "Quicker search", "Bigger pictures", "Later", "Update"]);
+    s.press("Update");
+    assert_eq!(s.app.updates.stage(), Stage::Getting(0));
+    for (stage, words) in [
+        (Stage::Getting(62), &["Getting 9.8.7", "62%", "Stop"][..]),
+        (Stage::Ready, &["Got 9.8.7", "Waits until it’s free", "Stop"]),
+        (Stage::Starting, &["Starting 9.8.7", "One moment"]),
+        (Stage::Trouble("It didn’t start. The old one is back".into()), &["Didn’t update", "It didn’t start. The old one is back", "Later", "Again"]),
+        (Stage::Done, &["Clips is up to date", "This is the new version", "OK"]),
+    ] {
+        found(&s, stage.clone());
+        s.wait(0.5);
+        assert_eq!(s.words(), words);
+        assert!(s.delay > Duration::from_secs(3600), "{stage:?} wants another frame");
+        let sheet = Rect::from_min_size(Pos2::ZERO, s.size()).shrink(ROOM + 7.0);
+        assert!(s.texts.iter().all(|(_, rect)| sheet.contains_rect(*rect)), "{stage:?} sticks out");
+    }
+    // Once it's been read that it's up to date, that goes.
+    s.press("OK");
+    s.wait(0.5);
+    assert_ne!(s.app.updates.stage(), Stage::Done);
+    assert_eq!((s.app.page, s.size()), (Page::History, size));
+}
+
+/// The badge goes, and it can still be had from the menu and from the About page.
+#[test]
+fn later_leaves_it_one_press_away() {
+    let mut s = Screen::full(1.0);
+    let size = s.size();
+    found(&s, Stage::Found);
+    s.wait(0.5);
+    let sheet = Rect::from_min_size(Pos2::ZERO, size).shrink(ROOM);
+    s.click(sheet.right_top() + vec2(2.0, -2.0));
+    s.wait(0.5);
+    s.press("Later");
+    s.wait(0.5);
+    assert_eq!((s.app.updates.stage(), s.app.page, s.size()), (Stage::Quiet, Page::History, size));
+    assert!(!s.app.updates.dot());
+    let sheet = Rect::from_min_size(Pos2::ZERO, size).shrink(ROOM);
+    assert!(!notice::on_badge(&s.app.updates, sheet, sheet.right_top()));
+    s.open(true);
+    assert_eq!(s.words()[0], "Update to 9.8.7");
+    s.press("Update to 9.8.7");
+    s.wait(0.5);
+    assert_eq!((s.app.updates.stage(), s.app.page), (Stage::Getting(0), Page::News));
+    // Stopped, it's as left alone as before.
+    s.press("Stop");
+    found(&s, Stage::Quiet);
+    s.wait(0.5);
+    assert!(s.words().contains(&"Update") && s.words().contains(&"Later"));
+    s.settings(Section::About);
+    assert!(s.words().contains(&"Clips 9.8.7") && s.words().contains(&"Update"), "{:?}", s.words());
+    // Escape goes back to the popup first.
+    s.open(false);
+    s.app.page = Page::News;
+    s.wait(0.3);
+    s.key(Key::Escape);
+    assert_eq!(s.app.page, Page::History);
+}
+
+/// The bar and Alt + F4 can ask for it, also when nothing is drawn.
+#[test]
+fn closing_a_window_leaves_clips_running() {
+    let mut s = Screen::full(1.0);
+    for big in [false, true] {
+        if big {
+            s.settings(Section::General);
+        }
+        let mut input = RawInput::default();
+        input.viewports.entry(input.viewport_id).or_default().events.push(egui::ViewportEvent::Close);
+        let out = s.ctx.clone().run_logic(&input, |ctx| s.app.asked_to_close(ctx));
+        assert!(out.viewport_commands.values().flatten().any(|command| *command == egui::ViewportCommand::CancelClose), "all of Clips would end");
+        assert!(s.app.settings.is_none());
+    }
+}
+
+#[test]
+fn looking_for_versions_is_off_until_its_switched_on() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::About);
+    let said = s.folder.join("updates.json");
+    assert!(!s.app.updates.on() && !said.exists());
+    s.press("Tell me about new versions");
+    assert!(s.app.updates.on() && std::fs::read_to_string(&said).unwrap().contains("\"on\": true"));
+    found(&s, Stage::Found);
+    s.wait(0.5);
+    assert!(s.has("Bigger pictures") && !s.has("Encrypted"));
+    s.press("Tell me about new versions");
+    assert!(!s.app.updates.on());
+    // Putting everything back switches it off too.
+    s.press("Tell me about new versions");
+    assert!(s.app.updates.on());
+    s.app.prefs.advanced = true;
+    s.settings(Section::General);
+    s.press("Reset settings");
+    s.click(s.texts.iter().find(|(text, _)| text == "Reset").unwrap().1.center());
+    assert!(!s.app.updates.on());
+}
+
+/// The new version finds the files free, and if it doesn't start everything's as it was.
+#[test]
+fn a_new_version_gets_the_files_and_the_keys() {
+    let mut s = Screen::full(1.0);
+    let before = s.clips();
+    s.app.prefs.keys = true;
+    s.app.use_prefs();
+    assert!(KEYS.get() && s.app.is_free());
+    assert!(Keeper::open(&s.folder, Box::new(Open)).is_err(), "only one can have them");
+    found(&s, Stage::Starting);
+    s.app.lend();
+    assert!(!KEYS.get());
+    assert_eq!(Keeper::open(&s.folder, Box::new(Open)).unwrap_or_else(|_| panic!("they're held on to")).clips(), before);
+    // Nothing's written meanwhile, whatever is pressed or copied.
+    let there = std::fs::metadata(s.folder.join("settings.json")).map(|file| file.modified().unwrap()).ok();
+    s.app.pause(true);
+    s.app.pause(false);
+    s.app.engine.ask(Job::Tidy);
+    s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(std::fs::metadata(s.folder.join("settings.json")).map(|file| file.modified().unwrap()).ok(), there);
+    found(&s, Stage::Trouble("It didn’t start. The old one is back".into()));
+    s.app.lend();
+    assert!(KEYS.get());
+    assert_eq!(s.clips(), before);
+    s.app.page = Page::History;
+    s.wait(0.3);
+    assert!(s.has(FIRST_LINE), "{:?}", s.words());
+    s.app.picked = Some("one".into());
+    assert!(!s.app.is_free());
 }

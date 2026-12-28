@@ -133,6 +133,25 @@ fn pictures() {
     let full = || Screen::full(SCALE);
     std::thread::scope(|all| {
         all.spawn(|| {
+            use renew::Stage;
+            let mut s = full();
+            for (name, stage) in [("found", Stage::Found), ("getting", Stage::Getting(62)), ("trouble", Stage::Trouble("No internet".into())), ("done", Stage::Done)] {
+                tests::found(&s, stage);
+                for page in [Page::History, Page::News] {
+                    s.app.page = page;
+                    s.wait(0.5);
+                    save(&format!("update {name} {page:?}"), &s);
+                }
+            }
+            tests::found(&s, Stage::Found);
+            s.app.updates.not_now();
+            s.open(true);
+            save("update menu", &s);
+            tests::found(&s, Stage::Found);
+            s.settings(settings::Section::About);
+            save("update about", &s);
+        });
+        all.spawn(|| {
             let mut s = full();
             save("01 history", &s);
             s.point(list(2, 100.0));

@@ -90,6 +90,26 @@ impl Engine {
         }
     }
 
+    /// Another copy of the program needs the files. Nothing's kept or shown until `take_back`.
+    pub fn let_go(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let State::Open(_) = &*state
+            && let State::Open(keeper) = std::mem::replace(&mut *state, State::Broken(Broken::InUse, Box::new(NoGuard)))
+        {
+            *state = State::Broken(Broken::InUse, keeper.let_go());
+        }
+    }
+
+    /// It didn't need them after all.
+    pub fn take_back(&self, prefs: &Prefs) {
+        let mut state = self.state.lock().unwrap();
+        if let State::Broken(Broken::InUse, _) = &*state
+            && let State::Broken(_, guard) = std::mem::replace(&mut *state, State::Broken(Broken::InUse, Box::new(NoGuard)))
+        {
+            *state = opened(&self.folder, guard, prefs);
+        }
+    }
+
     /// After damage: goes on with the last save, or with nothing. What was there is put aside, not deleted.
     pub fn repair(&self, back: bool, prefs: &Prefs) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();

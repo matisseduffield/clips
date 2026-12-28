@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/banner.webp" alt="Clips: everything you've copied, one key away"></p>
 
 <p align="center"><a href="https://github.com/matisseduffield/clips/releases/latest/download/Clips.exe"><img src="docs/download.webp" width="260" alt="Download for Windows"></a><br>
-<sub>One small program. No installer, no account, nothing online.</sub></p>
+<sub>One small program. No installer, no account. Online only to look for new versions, if you switch that on.</sub></p>
 
 - **Windows + V** opens it. Type to search, press Enter to paste.
 - **Text, links, colours, pictures and files,** each on its own if you like.

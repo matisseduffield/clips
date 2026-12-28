@@ -18,7 +18,7 @@ use clips::{
 use eframe::egui::{self, Color32, CornerRadius, Id, Key, Pos2, Rect, TextureHandle, Vec2, emath::TSTransform, pos2, vec2};
 use popup::{
     look::{self, BLUE, QUIET, ROOM, TEXT, WIDTH, bold, medium, white},
-    motion,
+    motion, notice,
     platform::{self, Event, Front, Origin, Picture, Window},
 };
 use std::{
@@ -39,6 +39,7 @@ mod pictures;
 #[cfg(test)]
 mod tests;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MARGIN: f32 = 8.0;
 /// As wide as everything in it.
 const INSIDE: f32 = WIDTH - 2.0 * MARGIN;
@@ -56,6 +57,8 @@ pub enum Page {
     History,
     Menu,
     Clear,
+    /// What the new version brings.
+    News,
 }
 
 /// One copy as it's shown.
@@ -164,6 +167,9 @@ pub struct App {
     opened: Instant,
     had_focus: bool,
     size: Vec2,
+    updates: renew::Updates,
+    /// The files and the keys are with a new version that's starting.
+    lent: bool,
 }
 
 impl App {
@@ -197,6 +203,10 @@ impl App {
             waker.request_repaint();
         });
         let mut app = Self::with(window, engine, prefs, events);
+        // The demo isn't the one to replace.
+        if !demo {
+            app.updates = notice::begin(&cc.egui_ctx, NAME, VERSION, &["settings.json", "clips.dat", "clips latest.dat"]);
+        }
         #[cfg(feature = "demo")]
         if demo {
             app.pretend();
@@ -229,6 +239,8 @@ impl App {
     fn with(window: Window, engine: Engine, prefs: Prefs, events: mpsc::Receiver<Event>) -> Self {
         let clear_after = Arc::new(AtomicBool::new(prefs.clear_after));
         Self {
+            updates: notice::asleep(NAME, VERSION, &engine.folder),
+            lent: false,
             window,
             engine,
             prefs,
@@ -376,6 +388,10 @@ impl App {
     }
 
     fn keep_prefs(&mut self) {
+        // A new version that's starting has the files to itself.
+        if self.lent {
+            return;
+        }
         if self.prefs.unread {
             // What was just pressed is let go: nothing counts before it's known what was chosen.
             self.prefs = Prefs::not_yet();
@@ -445,6 +461,29 @@ impl App {
         if self.checked.is_none_or(|at| at.elapsed() > Duration::from_secs(60)) {
             self.checked = Some(Instant::now());
             (self.check)();
+        }
+    }
+
+    /// Whether a new version can take over: not while a copy is on its way back to the clipboard.
+    fn is_free(&self) -> bool {
+        self.picked.is_none() && !self.leaving
+    }
+
+    /// Only one copy of the program can have the files and the keys, so a new version gets them before it asks. If it didn't start,
+    /// everything's taken up again.
+    fn lend(&mut self) {
+        let starts = self.updates.stage() == renew::Stage::Starting;
+        if starts == self.lent {
+            return;
+        }
+        self.lent = starts;
+        if starts {
+            self.engine.let_go();
+            (self.keys)(false);
+        } else {
+            self.engine.take_back(&self.prefs);
+            self.made = None;
+            self.use_prefs();
         }
     }
 
@@ -614,6 +653,7 @@ impl App {
         if self.settings.take().is_some() {
             self.put_away();
             self.closed = true;
+            self.updates.seen();
             self.window.gather();
             self.page = Page::History;
         } else if !self.leaving && !self.unseen && !motion::calm() && (self.visible)(self.window) {
@@ -623,6 +663,7 @@ impl App {
         } else if !self.leaving {
             self.put_away();
             self.closed = true;
+            self.updates.seen();
             self.window.hide();
         }
     }
@@ -644,6 +685,7 @@ impl App {
         if std::mem::take(&mut self.leaving) {
             self.put_away();
             self.closed = true;
+            self.updates.seen();
             self.window.gone();
         }
     }
@@ -677,6 +719,7 @@ impl App {
 
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        notice::drawn(&ctx);
         self.tall = self.free as f32 / ctx.pixels_per_point();
         if self.settings.is_some() {
             // Whatever the popup was doing.
@@ -703,7 +746,7 @@ impl App {
         let whole = self.whole();
         let sheet = Rect::from_min_size(Pos2::ZERO, whole).shrink(ROOM);
         let (focused, escape, beside) = ctx.input(|i| {
-            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at));
+            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::History && notice::on_badge(&self.updates, sheet, at)));
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
         // Clicking anywhere else closes it, on the shadow too.
@@ -744,7 +787,17 @@ impl App {
             let there = motion::run(&ctx, turned(), motion::SMOOTH).map_or(1.0, |gone| motion::glide(gone / motion::SMOOTH));
             ui.multiply_opacity(there);
             match self.page {
-                Page::History => self.draw_history(ui, sheet),
+                Page::History => {
+                    self.draw_history(ui, sheet);
+                    if notice::badge(ui, sheet, &self.updates) {
+                        self.turn_to(&ctx, Page::News);
+                    }
+                }
+                Page::News => {
+                    if !notice::page(ui, sheet, &self.updates, NAME, settings::mark) {
+                        self.turn_to(&ctx, Page::History);
+                    }
+                }
                 page => self.draw_page(ui, sheet, page),
             }
             if self.leaving {
@@ -796,6 +849,7 @@ impl App {
                 self.close();
             }
             Page::Clear => self.turn_to(ctx, Page::Menu),
+            Page::News => self.turn_to(ctx, Page::History),
         }
     }
 
@@ -821,9 +875,15 @@ impl App {
 impl eframe::App for App {
     /// Also runs while the popup is hidden.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.take_events(ctx);
         self.asked_to_close(ctx);
+        // A new version is taking over, and whatever comes in is for that one.
+        if platform::is_aside() {
+            return;
+        }
+        self.take_events(ctx);
         self.hear_new();
+        notice::tend(&self.updates, NAME, self.is_free());
+        self.lend();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
