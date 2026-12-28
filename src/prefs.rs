@@ -69,6 +69,9 @@ pub struct Prefs {
     pub trim: bool,
     pub advanced: bool,
     pub anchor: Option<(i32, i32)>,
+    /// They're there, but couldn't be read yet. Until they are, these stand in for them and are never saved.
+    #[serde(skip)]
+    pub unread: bool,
 }
 
 impl Default for Prefs {
@@ -99,6 +102,7 @@ impl Default for Prefs {
             trim: false,
             advanced: false,
             anchor: None,
+            unread: false,
         }
     }
 }
@@ -108,18 +112,31 @@ fn file(folder: &Path) -> PathBuf {
 }
 
 impl Prefs {
-    /// What a later version wrote and this one can't read is left out. But if it can't be told which programs to ignore, it starts
-    /// paused, as that may be the one thing that mattered.
+    /// For when nobody knows what was chosen: nothing new is kept, and nothing that's there is too old or too much.
+    fn lost() -> Self {
+        Self { paused: true, days: 0, count: COUNTS[COUNTS.len() - 1], ..Self::default() }
+    }
+
+    /// The same until they can be read, and as careful as they may turn out to be.
+    pub fn not_yet() -> Self {
+        Self { unread: true, hidden: true, ..Self::lost() }
+    }
+
     pub fn load(folder: &Path) -> Self {
-        let lost = Self { paused: true, ..Self::default() };
-        let bytes = match disk::patiently(|| std::fs::read(file(folder))) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::default(),
-            Err(_) => return lost,
+        disk::patiently(|| Self::read(folder)).unwrap_or_else(|_| Self::not_yet())
+    }
+
+    /// What a later version wrote and this one can't read is left out. But if it can't be told which programs to ignore, it starts
+    /// paused, as that may be the one thing that mattered. An error if something holds on to the file, so it isn't known what's in it.
+    pub fn read(folder: &Path) -> io::Result<Self> {
+        let bytes = match std::fs::read(file(folder)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            read => read?,
         };
         let Ok(serde_json::Value::Object(all)) = serde_json::from_slice(&bytes) else {
-            let _ = std::fs::rename(file(folder), folder.join("settings damaged.json"));
-            return lost;
+            // Never written over.
+            std::fs::rename(file(folder), folder.join("settings damaged.json"))?;
+            return Ok(Self::lost());
         };
         fn read<T: serde::de::DeserializeOwned>(all: &serde_json::Map<String, serde_json::Value>, name: &str) -> Option<T> {
             serde_json::from_value(all.get(name)?.clone()).ok()
@@ -129,7 +146,7 @@ impl Prefs {
         let ignore: Option<Vec<Source>> = read(&all, "ignore");
         // Versions before 0.2 had other numbers. The next one up, so that nothing has to go.
         let count = read(&all, "count").map_or(usual.count, |count: usize| COUNTS.into_iter().find(|there| *there >= count).unwrap_or(usual.count));
-        Self {
+        Ok(Self {
             days: read(&all, "days").filter(|days| DAYS.contains(days)).unwrap_or(usual.days),
             count,
             text: switch("text", true),
@@ -156,10 +173,14 @@ impl Prefs {
             trim: switch("trim", false),
             advanced: switch("advanced", false),
             anchor: read(&all, "anchor").flatten(),
-        }
+            unread: false,
+        })
     }
 
     pub fn save(&self, folder: &Path) -> Result<(), String> {
+        if self.unread {
+            return Err("The settings can’t be read yet".into());
+        }
         disk::write(&file(folder), &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?)
     }
 
@@ -184,7 +205,7 @@ impl Prefs {
 
     /// Everything as it was at first, but for what protects something: the ignored programs, a pause, and what's kept out of pictures.
     pub fn reset(&self) -> Self {
-        Self { ignore: self.ignore.clone(), paused: self.paused, until: self.until, hidden: self.hidden, after: self.after, anchor: self.anchor, advanced: self.advanced, ..Self::default() }
+        Self { ignore: self.ignore.clone(), paused: self.paused, until: self.until, hidden: self.hidden, after: self.after, anchor: self.anchor, advanced: self.advanced, unread: self.unread, ..Self::default() }
     }
 
     pub fn ignores(&self, source: &Source) -> bool {

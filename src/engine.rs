@@ -9,6 +9,7 @@ use crate::{
     vault::{self, Broken, Guard},
 };
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicU64, Ordering::Relaxed}, mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel}},
     time::Duration,
@@ -133,10 +134,13 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, todo: &Receiver<Job>, wake: impl Fn()) {
+        // With a full disk, say, what's too old can't go yet. Then it's tried again after a while, not all the time.
+        const LATER: u64 = 600;
+        let mut soonest = 1;
         loop {
             // Sleeps until there's something to do, or until something is too old. At most a day, as the clock may be changed.
             let next = match &*self.state.lock().unwrap() {
-                State::Open(keeper) => keeper.next_end().map(|end| end.saturating_sub(now()).clamp(1, 86_400)),
+                State::Open(keeper) => keeper.next_end().map(|end| end.saturating_sub(now()).clamp(soonest, 86_400)),
                 State::Broken(..) => None,
             };
             let job = match next {
@@ -150,7 +154,11 @@ impl Worker {
                     Err(_) => return,
                 },
             };
-            if let Err(why) = self.act(job) {
+            soonest = 1;
+            // If something in it panics, that's one copy less. Without this it would be every copy from then on, and nobody would know.
+            let done = catch_unwind(AssertUnwindSafe(|| self.act(job))).unwrap_or_else(|_| Err("Something went wrong".into()));
+            if let Err(why) = done {
+                soonest = LATER;
                 *self.trouble.lock().unwrap() = Some(why);
             }
             wake();

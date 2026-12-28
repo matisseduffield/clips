@@ -172,7 +172,7 @@ fn there(path: &Path) -> bool {
 
 /// Opens what's there, or starts a new one if nothing at all is. Changes nothing on disk.
 pub fn open(folder: &Path, guard: &dyn Guard) -> Result<(Contents, Vault), Broken> {
-    let has_spare = || fs::read(latest(folder)).is_ok_and(|bytes| open_bytes(&bytes, guard).is_ok());
+    let has_spare = || disk::patiently(|| fs::read(latest(folder))).is_ok_and(|bytes| open_bytes(&bytes, guard).is_ok());
     match disk::patiently(|| fs::read(file(folder))) {
         Ok(bytes) => open_bytes(&bytes, guard).map_err(|why| match why {
             Broken::Damaged { .. } => Broken::Damaged { spare: has_spare() },
@@ -217,7 +217,7 @@ pub fn start_again(folder: &Path, now: u64) -> Result<(), String> {
 
 /// Puts the list aside and the copy of its last save in its place.
 pub fn go_back(folder: &Path, guard: &dyn Guard, now: u64) -> Result<(), String> {
-    let bytes = fs::read(latest(folder)).map_err(|e| e.to_string())?;
+    let bytes = disk::patiently(|| fs::read(latest(folder))).map_err(|e| e.to_string())?;
     open_bytes(&bytes, guard).map_err(|why| why.to_string())?;
     move_to(&new_aside(folder, now)?, &file(folder))?;
     disk::write(&file(folder), &bytes)

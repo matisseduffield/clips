@@ -662,6 +662,71 @@ fn advanced_options_are_behind_one_switch() {
     assert!(!s.has("Reset settings") && !saved(&s).advanced);
 }
 
+/// As happened if a backup held on to the file when Clips started: the usual settings were saved over the real ones, ignored apps and all.
+#[test]
+fn settings_that_cannot_be_read_yet_are_waited_for_and_never_saved_over() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut s = Screen::full(1.0);
+    let mut chosen = Prefs { days: 1, count: 1000, keys: false, volume: 30, sounds: true, ..Prefs::default() };
+    chosen.ignore(&demo::source("Mail"), true);
+    chosen.save(&s.folder).unwrap();
+    let (file, many) = (s.folder.join("settings.json"), s.clips().len());
+    let before = std::fs::read(&file).unwrap();
+    let backup = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    s.app.prefs = Prefs::load(&s.folder);
+    s.app.use_prefs();
+    // From 1970, so that any limit is over.
+    let old = s.app.keep(|keeper| keeper.add(New::Text("old".into()), demo::source("Notes"), 1)).unwrap().unwrap();
+    s.open(false);
+    assert!(s.has("Paused") && HIDDEN.get());
+    // Whatever is pressed, nothing is kept by the wrong rules, and nothing goes.
+    s.press("Resume");
+    assert!(s.has("The settings can’t be read yet"), "{:?}", s.words());
+    s.settings(Section::General);
+    s.app.prefs.advanced = true;
+    s.wait(0.5);
+    s.press("Reset settings");
+    s.click(s.texts.iter().find(|(text, _)| text == "Reset").unwrap().1.center());
+    s.wait(0.5);
+    s.press("Open with Windows + V");
+    assert!(KEYS.get() && s.app.prefs == Prefs::not_yet() && s.app.engine.rules.lock().unwrap().paused);
+    s.app.engine.ask(Job::Tidy);
+    s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(s.clips().len(), many + 1);
+    drop(backup);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // The next look finds them, and all of it counts at once.
+    s.tell.send(Event::Due).unwrap();
+    s.wait(0.5);
+    assert_eq!(s.app.prefs, chosen);
+    assert!(!KEYS.get() && !HIDDEN.get());
+    assert_eq!(*s.app.engine.rules.lock().unwrap(), chosen.rules());
+    s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(s.clips().iter().all(|clip| clip.id != old), "it's over a day old");
+    s.press("Sounds");
+    assert!(!saved(&s).sounds && saved(&s).ignore == chosen.ignore);
+}
+
+/// As happened with "Close window" on the bar: all of Clips ended, and nothing was kept from then on.
+#[test]
+fn asked_to_close_only_the_window_goes() {
+    for settings in [true, false] {
+        let mut s = Screen::full(1.0);
+        if settings {
+            s.settings(Section::General);
+        }
+        let mut input = RawInput::default();
+        input.viewports.entry(input.viewport_id).or_default().events.push(egui::ViewportEvent::Close);
+        // The way it comes while the window is minimised, when nothing is drawn.
+        let out = s.ctx.clone().run_logic(&input, |ctx| s.app.asked_to_close(ctx));
+        assert!(out.viewport_commands.values().flatten().any(|command| *command == egui::ViewportCommand::CancelClose));
+        s.wait(0.5);
+        assert!(s.app.settings.is_none() && s.app.closed && s.texts.is_empty());
+        s.open(false);
+        assert_eq!(s.app.shown.len(), 15);
+    }
+}
+
 #[test]
 fn resetting_asks_and_leaves_what_protects() {
     let mut s = Screen::full(1.0);
@@ -1464,4 +1529,175 @@ fn a_copy_brings_a_lost_icon_back_but_not_every_copy() {
     assert_eq!((copy(&mut s, "One"), copy(&mut s, "Two"), copy(&mut s, "Three")), (1, 1, 1));
     s.app.checked = Instant::now().checked_sub(Duration::from_secs(61));
     assert_eq!(copy(&mut s, "Four"), 2);
+}
+
+// ------------------------------------------------------------ the keyboard
+
+#[test]
+fn a_new_copy_does_not_put_the_arrows_on_another_one() {
+    let mut s = Screen::full(1.0);
+    s.key(Key::ArrowDown);
+    s.key(Key::ArrowDown);
+    let on = s.app.shown[1].id.clone();
+    let add = |s: &Screen, words: &str| s.app.keep(|keeper| keeper.add(New::Text(words.into()), demo::source("Notes"), NOW).map(drop)).unwrap().unwrap();
+    add(&s, "Something new");
+    s.wait(0.5);
+    assert_eq!(s.app.chosen, Some(2));
+    // At the bottom of what's in view it doesn't go out of it.
+    for _ in 0..4 {
+        s.key(Key::ArrowDown);
+    }
+    let bottom = |s: &Screen| places_of(s)[s.app.chosen.unwrap()].bottom() - s.app.scroll;
+    assert!((bottom(&s) - s.app.high).abs() < 1.0);
+    add(&s, "And another");
+    s.wait(0.5);
+    assert!((bottom(&s) - s.app.high).abs() < 1.0);
+    for _ in 0..4 {
+        s.key(Key::ArrowUp);
+    }
+    // One that comes in the moment something's pressed counts too.
+    add(&s, "And one more");
+    s.key(Key::Delete);
+    assert!(s.clips().iter().all(|clip| clip.id != on) && s.clips().len() == 17, "another one was deleted");
+    // The next one has its place now. If the one it's on goes by itself, it's on none.
+    let on = s.app.shown[s.app.chosen.unwrap()].id.clone();
+    s.app.keep(|keeper| keeper.delete(&on, NOW)).unwrap().unwrap();
+    s.key(Key::Enter);
+    assert!(!s.app.leaving && !s.app.closed, "it took one nobody chose");
+}
+
+#[test]
+fn enter_is_for_whatever_the_tab_key_went_to() {
+    let mut s = Screen::full(1.0);
+    s.write("light");
+    // The cross, "All", "Text", "Links".
+    for _ in 0..4 {
+        s.key(Key::Tab);
+    }
+    s.key(Key::Enter);
+    assert!(!s.app.closed, "it took a copy instead");
+    assert_eq!(s.app.filter, Filter::Links);
+    // An arrow goes back to the list, and to typing.
+    s.key(Key::ArrowDown);
+    assert_eq!((s.app.chosen, s.ctx.memory(|m| m.focused())), (Some(0), Some(history::search_box())));
+    s.key(Key::Enter);
+    assert_eq!(s.put(), "https://maps.example.com/eastbridge/old-lighthouse");
+}
+
+#[test]
+fn enter_in_the_same_moment_as_the_last_letter_counts_it() {
+    let mut s = Screen::full(1.0);
+    s.frame(vec![E::Text("lemon".into()), E::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    assert_eq!(s.put(), "Milk, eggs, sourdough, two lemons");
+}
+
+#[test]
+fn the_arrows_get_to_every_image() {
+    let mut s = Screen::full(1.0);
+    s.press("Images");
+    for (key, on) in [(Key::ArrowDown, 0), (Key::ArrowRight, 1), (Key::ArrowDown, 3), (Key::ArrowRight, 3), (Key::ArrowLeft, 2), (Key::ArrowUp, 0), (Key::ArrowLeft, 0)] {
+        s.key(key);
+        assert_eq!(s.app.chosen, Some(on), "{key:?}");
+    }
+}
+
+#[test]
+fn a_question_has_the_keyboard_to_itself() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::History);
+    s.press("Clear history");
+    s.key(Key::Tab);
+    s.key(Key::Space);
+    assert_eq!(s.app.settings.unwrap().section, Section::History, "something behind it was pressed");
+    assert_eq!(s.app.settings.unwrap().ask, Some(Ask::Clear { pinned_too: true }));
+    // Past the last one it starts again, and Enter does what the button says.
+    for _ in 0..4 {
+        s.key(Key::Tab);
+    }
+    s.key(Key::Tab);
+    s.key(Key::Enter);
+    assert!(s.clips().is_empty() && s.app.settings.unwrap().ask.is_none());
+}
+
+// ------------------------------------------------------------ what's left once it's closed
+
+#[test]
+fn with_animations_off_nothing_copied_is_left_either() {
+    for key in [Key::Escape, Key::Enter] {
+        let mut s = Screen::full(1.0);
+        motion::settle(true);
+        s.key(Key::ArrowDown);
+        s.frame(vec![E::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        assert!(s.app.closed && s.app.shown.is_empty() && s.app.textures.is_empty(), "{key:?}");
+        motion::settle(false);
+    }
+}
+
+#[test]
+fn locking_the_pc_over_the_settings_leaves_nothing_copied() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::Privacy);
+    s.tell.send(Event::Locked).unwrap();
+    s.wait(0.2);
+    assert!(s.app.settings.is_none() && s.app.shown.is_empty() && s.app.textures.is_empty(), "the history was drawn in their place");
+    s.settings(Section::Privacy);
+    assert!(s.has("Encrypted"));
+}
+
+#[test]
+fn a_question_left_open_is_gone_the_next_time() {
+    let mut s = Screen::full(1.0);
+    s.settings(Section::History);
+    s.press("Clear history");
+    s.open_by_keys();
+    let ctx = s.ctx.clone();
+    s.app.open_settings(&ctx, Section::General);
+    s.frame(Vec::new());
+    s.frame(Vec::new());
+    assert!(!s.has("Clear history?"), "{:?}", s.words());
+}
+
+#[test]
+fn nothing_jumps_while_paused_either() {
+    let mut s = Screen::full(1.0);
+    s.app.pause(true);
+    s.open(false);
+    let size = s.size();
+    s.write("zzz");
+    assert!(s.has("Nothing found") && s.has("Paused"));
+    assert_eq!(s.size(), size, "the popup changed its size while someone was typing");
+    // It isn't said twice.
+    s.app.keep(|keeper| keeper.clear(true, NOW)).unwrap().unwrap();
+    s.open(false);
+    assert_eq!(s.words().iter().filter(|word| **word == "Paused").count(), 1);
+}
+
+#[test]
+fn fewer_days_count_from_now_on() {
+    let mut s = Screen::empty(1.0);
+    s.app.clock = engine::now;
+    // The engine worked out when this one ends while it was still 30 days.
+    let raw = clips::board::Raw::Text("From yesterday".into());
+    s.app.engine.ask(Job::New(clips::board::Taken { raw, source: demo::source("Notes") }));
+    s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    s.app.keep(|keeper| {
+        keeper.clear(true, engine::now()).unwrap();
+        keeper.add(New::Text("From yesterday".into()), demo::source("Notes"), engine::now() - 86_400 + 4).unwrap();
+    });
+    s.settings(Section::History);
+    s.press("1 day");
+    assert_eq!((saved(&s).days, s.clips().len()), (1, 1));
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(s.clips().is_empty(), "it stays until the end by the old number");
+}
+
+#[test]
+fn what_goes_wrong_is_said_in_full() {
+    let s = Screen::full(1.0);
+    let painter = s.ctx.layer_painter(egui::LayerId::background());
+    for words in ["Another app is using the clipboard", "Windows won’t report new copies", "Windows wouldn’t take that copy", "That image can’t be read any more", "That copy is gone", "Something went wrong", "No room for more pins", "The settings can’t be read yet", "Screenshots can show this", "Windows couldn’t lock the key."] {
+        let room = INSIDE - (parts::button_width(&painter, "OK") - 8.0) - 28.0;
+        let wide = parts::cut(&painter, words, medium(13.0), f32::INFINITY, TEXT).size().x;
+        assert!(wide <= room, "{words} is cut off: {wide} of {room}");
+    }
 }

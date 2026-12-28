@@ -13,10 +13,13 @@ pub const MOST_PNG: usize = 40 * 1024 * 1024;
 /// The small one fills a row on a screen at 200%.
 const SMALL: (u32, u32) = (576, 192);
 
-/// Up to the nought at the end.
+/// Up to the nought at the end. Made with all its room at once: growing would leave pieces behind.
 pub fn text(bytes: &[u8]) -> String {
-    let units: Zeroizing<Vec<u16>> = Zeroizing::new(bytes.chunks_exact(2).map(|two| u16::from_le_bytes([two[0], two[1]])).take_while(|unit| *unit != 0).collect());
-    String::from_utf16_lossy(&units)
+    let units = || bytes.chunks_exact(2).map(|two| u16::from_le_bytes([two[0], two[1]])).take_while(|unit| *unit != 0);
+    let letters = || char::decode_utf16(units()).map(|letter| letter.unwrap_or(char::REPLACEMENT_CHARACTER));
+    let mut out = String::with_capacity(letters().map(char::len_utf8).sum());
+    out.extend(letters());
+    out
 }
 
 pub fn text_bytes(text: &str) -> Zeroizing<Vec<u8>> {
@@ -65,7 +68,7 @@ pub struct Shot {
 pub fn shot(raw: &Raw) -> Option<Shot> {
     let picture = match raw {
         Raw::Png(bytes) => decoded(PngDecoder::new(Cursor::new(&bytes[..])).ok()?)?,
-        Raw::Dib(bytes) => match with_masks(bytes) {
+        Raw::Dib(bytes) => match as_expected(bytes) {
             Some(bytes) => decoded(BmpDecoder::new_without_file_header(Cursor::new(&bytes[..])).ok()?)?,
             None => decoded(BmpDecoder::new_without_file_header(Cursor::new(&bytes[..])).ok()?)?,
         },
@@ -75,16 +78,23 @@ pub fn shot(raw: &Raw) -> Option<Shot> {
 }
 
 /// The newer headers say in themselves which bits are red, green and blue. Some programs say it once more behind the header and some
-/// don't, and the decoder counts on it. This puts it there if it isn't.
-fn with_masks(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+/// don't, and the decoder counts on it. This puts it there if it isn't. And it takes out a list of colours, which even a picture that
+/// needs none may have for old screens: the decoder would take it for the first dots.
+fn as_expected(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let number = |at: usize| bytes.get(at..at + 4).map(|four| u32::from_le_bytes(four.try_into().unwrap()));
-    let head = number(0).filter(|head| matches!(head, 108 | 124))? as usize;
-    let masks = bytes.get(40..52)?;
-    if number(16)? != 3 || bytes.get(head..head + 12)? == masks {
+    let head = number(0).filter(|head| matches!(head, 40 | 108 | 124))? as usize;
+    let masks = if number(16)? == 3 { bytes.get(40..52)? } else { &[] };
+    let there = head == 40 || bytes.get(head..)?.starts_with(masks);
+    let start = head + if there { masks.len() } else { 0 };
+    let bits = u64::from(number(12)? >> 16);
+    let dots = (u64::from(number(4)?) * bits).div_ceil(32) .saturating_mul(4 * u64::from(number(8)?.cast_signed().unsigned_abs()));
+    // Some give a number but no list.
+    let colours = Some(u64::from(number(32)?) * 4).filter(|list| bits >= 16 && dots.saturating_add(start as u64 + list) <= bytes.len() as u64).unwrap_or(0) as usize;
+    if there && colours == 0 {
         return None;
     }
     let mut out = Zeroizing::new(Vec::with_capacity(bytes.len() + 12));
-    for part in [&bytes[..head], masks, &bytes[head..]] {
+    for part in [&bytes[..head], masks, &bytes[start + colours..]] {
         out.extend_from_slice(part);
     }
     Some(out)

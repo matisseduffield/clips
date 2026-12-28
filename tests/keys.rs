@@ -86,6 +86,7 @@ fn windows_lets_them_be_taken_and_given_back() {
     for _ in 0..3 {
         assert!(clips::keys::set(true, || {}), "Windows wouldn't have it");
         assert!(clips::keys::set(true, || {}), "asking again changes nothing");
+        clips::keys::again();
         assert!(clips::keys::set(false, || {}));
     }
 }

@@ -4,7 +4,7 @@ A searchable history of what's been copied, in a popup above the taskbar. Works 
 
 ## Parts
 
-- `src/win.rs`: the real clipboard, Windows' own lock (DPAPI), and being told when something's copied. The only part tests don't touch.
+- `src/win.rs`: the real clipboard, Windows' own lock (DPAPI), being told when something's copied, and letters without their accents for searching. Tests touch only the lock and the letters.
 - `src/board.rs`: what may be taken. It's decided before any content is read, and whatever can't be checked is skipped.
 - `src/clip.rs`, `src/shapes.rs`: text, links, colours, images and files, and turning clipboard formats into them and back.
 - `src/vault.rs`: the locked files. `src/keeper.rs`: the history and its limits. `src/engine.rs`: the thread that ties them together.
@@ -18,13 +18,13 @@ Anything marked as private by the program it came from, anything from Stash or S
 
 ## Limits
 
-500 copies and 30 days unless something else is chosen, 8 MB of text, 256 MB of images. Pinned copies stay. A damaged history is put aside, never written over.
+500 copies and 30 days unless something else is chosen, 8 MB of text, 256 MB of images. Pinned copies stay. A damaged history is put aside, never written over. Nor are the settings: if something holds on to their file at the start, nothing is kept and nothing goes until they've been read, which is tried every five seconds (`read_again` in `src/app.rs`).
 
 Files are in `%APPDATA%\Clips`: `clips.dat`, `clips latest.dat` (the save before), `pictures`, `set aside`, and `settings.json`.
 
 ## Windows + V
 
-Clips first asks for the keys the ordinary way. Windows has them already, so it then sees keys before others do, for as long as the switch is on. Only V is looked at, and whether the Windows key is held. No Windows setting is changed. It can't work while a program that runs as administrator is in front: Windows' own list opens then. Windows + V with Ctrl, Alt or Shift is passed on.
+Clips first asks for the keys the ordinary way. Windows has them already, so it then sees keys before others do, for as long as the switch is on. Only V is looked at, and whether the Windows key is held. No Windows setting is changed. It can't work while a program that runs as administrator is in front: Windows' own list opens then. Windows + V with Ctrl, Alt or Shift is passed on. Windows stops asking a listener that was ever too slow, without a word, so it's put in afresh when the PC is unlocked or wakes up.
 
 A pick is pasted by pressing Ctrl + V in the window that was in front, if it's in front again. Otherwise it's only copied.
 
@@ -55,6 +55,10 @@ To replace the program without the popup opening, start it with `--minimized`.
 ## Who gets the keyboard back
 
 Closed with Windows + V, Escape or a pick, the popup hands the keyboard back at once, before it fades: to the window that was in front when Windows + V was pressed. If that one is gone, or the popup was opened over the settings or by its icon, it goes to the window used last. After a click elsewhere it stays where the click was. Only the window from which Windows + V was pressed ever gets a paste. The rule is `heir` in `popup/src/platform.rs`.
+
+## "Close window"
+
+The bar and Alt + F4 can ask the settings and the popup to close. The window library then ends the program unless it's told not to, so `asked_to_close` in `src/app.rs` only puts the window away. Quit is in the menu and the settings.
 
 ## Windows + V over Clips itself
 

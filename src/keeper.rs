@@ -2,11 +2,13 @@
 
 use crate::{
     clip::{Body, Clip, Filter, Source},
+    disk,
     shapes::Shot,
     vault::{self, Broken, Contents, Guard, Vault},
+    win,
 };
 use std::{fs, os::windows::fs::OpenOptionsExt, path::{Path, PathBuf}};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const DAY: u64 = 86_400;
 
@@ -26,7 +28,7 @@ impl Default for Limits {
     }
 }
 
-/// What's pinned is never dropped, so it can only be this much. There's always room for something new.
+/// What's pinned is never dropped, so it can only be this much, and half of any limit. There's always room for something new.
 const PINS: usize = 200;
 
 pub enum New {
@@ -56,7 +58,7 @@ impl Keeper {
             fs::create_dir_all(folder)?;
             fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(folder.join("in use"))
         };
-        let only = match hold() {
+        let only = match disk::patiently(hold) {
             Ok(only) => only,
             Err(e) if e.raw_os_error() == Some(32) => return Err((Broken::InUse, guard)),
             Err(e) => return Err((Broken::Io(e.to_string()), guard)),
@@ -81,7 +83,7 @@ impl Keeper {
 
     /// Those with every word of `search` in them, the newest first.
     pub fn find<'a>(&'a self, search: &str, filter: Filter) -> impl Iterator<Item = &'a Clip> + use<'a> {
-        let words: Zeroizing<Vec<String>> = Zeroizing::new(search.to_lowercase().split_whitespace().map(str::to_owned).collect());
+        let words: Zeroizing<Vec<String>> = Zeroizing::new(win::plain(search).split_whitespace().map(str::to_owned).collect());
         self.contents.clips.iter().filter(move |clip| filter.fits(&clip.body) && clip.has(&words))
     }
 
@@ -116,11 +118,16 @@ impl Keeper {
             let id = clip.id.clone();
             // One whose file was lost or damaged is whole again.
             if let New::Picture(shot) = &new
-                && self.picture(&id, false).is_none_or(|png| *png != shot.png)
+                && (self.picture(&id, false).is_none_or(|png| *png != shot.png) || self.picture(&id, true).is_none_or(|png| *png != shot.small))
             {
                 self.save_shot(&id, shot)?;
             }
             next.clips.insert(if self.to_top { 0 } else { at }, clip);
+            match new {
+                New::Text(mut text) => text.zeroize(),
+                New::Files(mut paths) => paths.zeroize(),
+                New::Picture(_) => {}
+            }
             self.trim(&mut next, now);
             return self.save(next, now).map(|()| id);
         }
@@ -137,7 +144,8 @@ impl Keeper {
         next.clips.insert(0, Clip { id: id.clone(), at: now, fresh: now, source, pinned: false, body });
         self.trim(&mut next, now);
         let saved = self.save(next, now);
-        if saved.is_err() && picture && self.get(&id).is_none() {
+        // It wasn't saved, or there was no room for it.
+        if picture && self.get(&id).is_none() {
             vault::drop_picture(&self.folder, &id);
         }
         saved.map(|()| id)
@@ -159,8 +167,11 @@ impl Keeper {
     fn cut(limits: Limits, contents: &mut Contents, now: u64) {
         let Limits { count, days, text, pictures } = limits;
         let pinned = |all: &Contents| all.clips.iter().filter(|clip| clip.pinned).fold((0, 0, 0), |sum, clip| add(sum, &clip.body));
-        let mut used = pinned(contents);
-        let mut full = false;
+        // They may be more than that if the limits were higher when they were pinned. The other half is still for the rest.
+        let (many, words, shots) = pinned(contents);
+        let mut used = (many.min(count / 2), words.min(text / 2), shots.min(pictures / 2));
+        // Too many pictures are no reason to drop text, nor the other way round.
+        let (mut full, mut no_text, mut no_pictures) = (false, false, false);
         contents.clips.retain(|clip| {
             if clip.pinned {
                 return true;
@@ -169,11 +180,14 @@ impl Keeper {
                 return false;
             }
             let with = add(used, &clip.body);
-            full |= with.0 > count || with.1 > text || with.2 > pictures;
-            if !full {
+            let kind = if matches!(clip.body, Body::Picture { .. }) { &mut no_pictures } else { &mut no_text };
+            full |= with.0 > count;
+            *kind |= with.1 > text || with.2 > pictures;
+            let stays = !full && !*kind;
+            if stays {
                 used = with;
             }
-            !full
+            stays
         });
     }
 

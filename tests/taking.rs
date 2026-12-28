@@ -176,7 +176,7 @@ fn paths_and_text_that_make_no_sense_are_no_trouble() {
 
 #[test]
 fn links_and_colours_are_told_from_text() {
-    for link in ["https://example.com", " http://example.com/a?b=c#d \n", "www.example.com/x", "http://localhost:3000/", "HTTPS://EXAMPLE.COM", "https://[::1]/x"] {
+    for link in ["https://example.com", " http://example.com/a?b=c#d \n", "www.example.com/x", "http://localhost:3000/", "HTTPS://EXAMPLE.COM", "https://[::1]/x", "http://ünal.example/a", "www.é.example"] {
         assert!(is_link(link), "{link}");
     }
     for no in ["example.com", "https://", "https://x", "www.", "see https://example.com now", "https:// example.com", "report.pdf", "ftp", "", "€€€", "www.€"] {
@@ -255,6 +255,14 @@ mod pictures {
         let mut longer = shapes::dib_v5(&picture);
         longer.extend([0; 12]);
         assert_eq!(shapes::shot(&dib(longer)).unwrap(), whole);
+        // A list of colours for old screens may come before the dots, or only its length is there.
+        for (from, head) in [(plain_dib(&picture, 24, false, 0), 40), (plain_dib(&picture, 32, true, 0), 40), (shapes::dib_v5(&picture), 124)] {
+            let mut listed = from;
+            listed[32..36].copy_from_slice(&3u32.to_le_bytes());
+            assert_eq!(shapes::shot(&dib(listed.clone())).unwrap(), whole);
+            listed.splice(head..head, [0x55; 12]);
+            assert_eq!(shapes::shot(&dib(listed)).unwrap(), whole);
+        }
         assert_eq!(shapes::shot(&Raw::Png(Zeroizing::new(whole.png.clone()))).unwrap(), whole);
         assert_eq!(shapes::picture(&whole.png).unwrap(), picture);
     }
@@ -286,6 +294,10 @@ mod pictures {
         let mut huge = plain_dib(&made_up(1, 1), 32, false, 0);
         huge[4..8].copy_from_slice(&60_000u32.to_le_bytes());
         huge[8..12].copy_from_slice(&60_000u32.to_le_bytes());
+        assert!(shapes::shot(&dib(huge.clone())).is_none());
+        huge[4..12].fill(0xFF);
+        huge[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
+        huge[32..36].fill(0xFF);
         assert!(shapes::shot(&dib(huge)).is_none());
     }
 }

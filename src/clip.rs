@@ -1,7 +1,8 @@
 //! One copy, what kind it is, and how it's shown on a line.
 
+use crate::win::plain;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The program something was copied from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,20 +117,18 @@ impl Filter {
 }
 
 impl Clip {
-    /// Whether all of these words, in small letters, are somewhere in it or in the name of the program it's from.
+    /// Whether all of these words, in small letters without accents, are somewhere in it or in the name of the program it's from.
     pub fn has(&self, words: &[String]) -> bool {
         if words.is_empty() {
             return true;
         }
-        let source = self.source.name.to_lowercase();
-        let mut inside = match &self.body {
-            Body::Files(paths) => paths.join("\n").to_lowercase(),
-            Body::Picture { .. } => "image picture".into(),
-            other => other.text().unwrap_or_default().to_lowercase(),
+        let source = plain(&self.source.name);
+        let inside = match &self.body {
+            Body::Files(paths) => plain(&Zeroizing::new(paths.join("\n"))),
+            Body::Picture { .. } => plain("image picture"),
+            other => plain(other.text().unwrap_or_default()),
         };
-        let all = words.iter().all(|word| inside.contains(word) || source.contains(word));
-        inside.zeroize();
-        all
+        words.iter().all(|word| inside.contains(word) || source.contains(word))
     }
 
     /// One line in two parts: what's said in white, and in grey after it.
@@ -169,9 +168,9 @@ pub fn is_link(text: &str) -> bool {
     if text.len() > 8192 || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    let small = text.get(..8.min(text.len())).map(str::to_lowercase).unwrap_or_default();
-    let known = small.starts_with("https://") || small.starts_with("http://");
-    if !known && !small.starts_with("www.") {
+    let starts = |with: &str| text.get(..with.len()).is_some_and(|start| start.eq_ignore_ascii_case(with));
+    let known = starts("https://") || starts("http://");
+    if !known && !starts("www.") {
         return false;
     }
     let (host, _) = site(text);

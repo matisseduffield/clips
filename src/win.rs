@@ -15,6 +15,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, LocalFree, SetLastError, WPARAM},
+    Globalization::{NormalizationD, NormalizeString},
     Graphics::{Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, Gdi::*},
     Security::Cryptography::*,
     Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
@@ -104,15 +105,32 @@ pub struct Real;
 
 struct Hold;
 
-impl Board for Real {
-    fn hold(&mut self) -> Option<Box<dyn Held + '_>> {
+impl Hold {
+    fn new() -> Option<Self> {
         // Another program may be using it for a moment.
         (0..10).find_map(|attempt| {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            (unsafe { OpenClipboard(ptr::null_mut()) } != 0).then(|| Box::new(Hold) as Box<dyn Held>)
+            (unsafe { OpenClipboard(ptr::null_mut()) } != 0).then(|| Self)
         })
+    }
+}
+
+impl Board for Real {
+    fn hold(&mut self) -> Option<Box<dyn Held + '_>> {
+        Some(Box::new(Hold::new()?))
+    }
+}
+
+/// The real one, but only while Windows' count of its changes is still this. Another copy may come in while this waits for its turn,
+/// from someone who wasn't in front when that was looked at. Then it counts as busy, and everything's looked at again.
+struct Unchanged(u32);
+
+impl Board for Unchanged {
+    fn hold(&mut self) -> Option<Box<dyn Held + '_>> {
+        let hold = Hold::new()?;
+        if unsafe { GetClipboardSequenceNumber() } == self.0 { Some(Box::new(hold)) } else { None }
     }
 }
 
@@ -202,6 +220,28 @@ impl Held for Hold {
         }
         done
     }
+}
+
+// ------------------------------------------------------------ letters
+
+/// In small letters and without accents, for searching: however someone types it, it's found. Windows knows which letters have them.
+pub fn plain(text: &str) -> Zeroizing<String> {
+    let small = Zeroizing::new(text.to_lowercase());
+    if small.is_ascii() {
+        return small;
+    }
+    let mut units = Zeroizing::new(Vec::with_capacity(small.len()));
+    units.extend(small.encode_utf16());
+    // An accent becomes a letter of its own. Asked without room for them, Windows says how much is enough.
+    let apart = |to: &mut [u16]| unsafe { NormalizeString(NormalizationD, units.as_ptr(), units.len() as i32, if to.is_empty() { ptr::null_mut() } else { to.as_mut_ptr() }, to.len() as i32) };
+    let mut letters = Zeroizing::new(vec![0; apart(&mut []).max(0) as usize]);
+    let many = apart(&mut letters).max(0) as usize;
+    if many == 0 {
+        return small;
+    }
+    let mut out = Zeroizing::new(String::with_capacity(3 * many));
+    out.extend(char::decode_utf16(letters[..many].iter().copied()).flatten().filter(|letter| !matches!(letter, '\u{300}'..='\u{36F}')));
+    out
 }
 
 // ------------------------------------------------------------ who it was
@@ -368,15 +408,18 @@ pub fn icon(path: &str) -> Option<image::RgbaImage> {
 struct Watch {
     jobs: SyncSender<Job>,
     rules: Arc<Mutex<Rules>>,
-    fronts: Fronts,
     me: String,
     /// Windows counts every change of the clipboard. This is the last one looked at.
     seen: u32,
+    /// When the last change was heard of. Who was in front counts from then, however long it takes to get a look.
+    at: u64,
     tries: u32,
 }
 
 thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    /// Apart from the rest, which is taken out during a look: whoever comes to the front then mustn't be missed.
+    static FRONTS: RefCell<Fronts> = RefCell::default();
 }
 
 const LOOK: usize = 1;
@@ -390,9 +433,8 @@ pub fn watch(jobs: SyncSender<Job>, rules: Arc<Mutex<Rules>>) -> bool {
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
         let me = std::env::current_exe().ok().and_then(|path| Some(path.file_name()?.to_string_lossy().to_lowercase())).unwrap_or_default();
-        let mut fronts = Fronts::default();
-        fronts.came(in_front(), GetTickCount64());
-        WATCH.set(Some(Watch { jobs, rules, fronts, me, seen: GetClipboardSequenceNumber(), tries: 0 }));
+        came(in_front());
+        WATCH.set(Some(Watch { jobs, rules, me, seen: GetClipboardSequenceNumber(), at: 0, tries: 0 }));
         let class = wide("ClipsListener");
         let mut kind: WNDCLASSW = std::mem::zeroed();
         kind.lpfnWndProc = Some(heard);
@@ -419,19 +461,18 @@ fn in_front() -> Who {
     if window.is_null() { Who::Nobody } else { who(window) }
 }
 
+fn came(who: Who) {
+    FRONTS.with_borrow_mut(|fronts| fronts.came(who, unsafe { GetTickCount64() }));
+}
+
 unsafe extern "system" fn came_to_front(_: HWINEVENTHOOK, _: u32, window: HWND, _: i32, _: i32, _: u32, _: u32) {
-    let who = if window.is_null() { Who::Nobody } else { who(window) };
-    WATCH.with_borrow_mut(|watch| {
-        if let Some(watch) = watch {
-            watch.fronts.came(who, unsafe { GetTickCount64() });
-        }
-    });
+    came(if window.is_null() { Who::Nobody } else { who(window) });
 }
 
 unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
         WM_CLIPBOARDUPDATE => {
-            WATCH.with_borrow_mut(|watch| watch.as_mut().map(|watch| watch.tries = 0));
+            WATCH.with_borrow_mut(|watch| watch.as_mut().map(|watch| (watch.at, watch.tries) = (unsafe { GetTickCount64() }, 0)));
             unsafe { SetTimer(window, LOOK, SOON, None) };
         }
         WM_TIMER if w == LOOK => {
@@ -456,7 +497,7 @@ impl Watch {
             return false;
         }
         let rules = self.rules.lock().unwrap().clone().at(crate::engine::now());
-        let mut lately = self.fronts.lately(unsafe { GetTickCount64() }, rules.after);
+        let mut lately = FRONTS.with_borrow_mut(|fronts| fronts.lately(self.at, rules.after));
         let front = in_front();
         // For a moment in between two windows there's nobody.
         if front == Who::Nobody && self.tries < 5 {
@@ -464,7 +505,7 @@ impl Watch {
             return true;
         }
         lately.push(front);
-        match board::take(&mut Real, &rules, &lately, &self.me) {
+        match board::take(&mut Unchanged(number), &rules, &lately, &self.me) {
             Err(Skip::Busy) if self.tries < 5 => {
                 self.tries += 1;
                 return true;

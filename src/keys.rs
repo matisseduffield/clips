@@ -113,6 +113,7 @@ const NOBODY: u16 = 0xE8;
 const PLAIN: i32 = 1;
 const ASIDE: i32 = 2;
 const GO: u32 = WM_APP;
+const AGAIN: u32 = WM_APP + 1;
 
 thread_local! {
     static KEYS: RefCell<Keys> = RefCell::default();
@@ -148,6 +149,13 @@ fn press(key: u16) {
 /// The thread that has the keys, and what ends it.
 static RUNNING: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 
+/// If an answer ever took too long, as it may while the PC wakes up, Windows has stopped asking without a word. This makes it ask again.
+pub fn again() {
+    if let Some((id, _)) = &*RUNNING.lock().unwrap() {
+        unsafe { PostThreadMessageW(*id, AGAIN, 0, 0) };
+    }
+}
+
 /// Takes the keys or gives them back. False if Windows won't let Clips have them. `open` is called for every press.
 pub fn set(on: bool, open: fn()) -> bool {
     let mut running = RUNNING.lock().unwrap();
@@ -164,13 +172,16 @@ pub fn set(on: bool, open: fn()) -> bool {
         let mut message: MSG = std::mem::zeroed();
         // Gives the thread its queue, without which nothing can be posted to it.
         PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_NOREMOVE);
-        let hook = if RegisterHotKey(ptr::null_mut(), PLAIN, MOD_WIN | MOD_NOREPEAT, u32::from(VK_V)) != 0 {
+        let listen = || {
+            KEYS.set(Keys::new(first_repeat()));
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(seen), GetModuleHandleW(ptr::null()), 0)
+        };
+        let mut hook = if RegisterHotKey(ptr::null_mut(), PLAIN, MOD_WIN | MOD_NOREPEAT, u32::from(VK_V)) != 0 {
             None
         } else {
             // Windows waits for the answer before anything else gets the key, so this goes before other work.
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-            KEYS.set(Keys::new(first_repeat()));
-            Some(SetWindowsHookExW(WH_KEYBOARD_LL, Some(seen), GetModuleHandleW(ptr::null()), 0))
+            Some(listen())
         };
         if hook.is_some_and(|hook| hook.is_null()) {
             let _ = send.send(None);
@@ -187,6 +198,13 @@ pub fn set(on: bool, open: fn()) -> bool {
                 GO => {
                     press(NOBODY);
                     open();
+                }
+                AGAIN if let Some(old) = hook => {
+                    let new = listen();
+                    if !new.is_null() {
+                        UnhookWindowsHookEx(old);
+                        hook = Some(new);
+                    }
                 }
                 WM_HOTKEY if message.wParam as i32 == PLAIN => open(),
                 WM_HOTKEY if message.wParam as i32 == ASIDE => {

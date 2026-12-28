@@ -160,7 +160,8 @@ impl App {
     }
 
     fn noted(&self) -> bool {
-        self.note.is_some() || (self.prefs.paused && !self.shown.is_empty())
+        // An empty history says it by itself.
+        self.note.is_some() || self.prefs.paused && !(self.shown.is_empty() && self.search.is_empty() && self.filter == Filter::All)
     }
 
     pub(super) fn history_high(&self) -> f32 {
@@ -174,7 +175,7 @@ impl App {
         if let Some(why) = self.broken.clone() {
             return self.draw_broken(ui, sheet, &why);
         }
-        self.keys(ui.ctx());
+        let enter = self.keys(ui.ctx());
         let inside = sheet.shrink(MARGIN);
         let row = |top: f32, high: f32| Rect::from_min_size(inside.min + vec2(0.0, top), vec2(INSIDE, high));
         self.search_field(ui, row(0.0, SEARCH));
@@ -184,6 +185,12 @@ impl App {
         }
         let list = row(SEARCH + BAR + 2.0 * MARGIN, self.high);
         self.refresh();
+        if enter {
+            self.enter();
+            if self.closed {
+                return;
+            }
+        }
         if std::mem::take(&mut self.shift.fresh) {
             motion::begin(ui.ctx(), shifted());
         }
@@ -217,39 +224,64 @@ impl App {
         self.to_top(ctx);
     }
 
-    /// The arrows go through the list while the search box keeps the keyboard. Enter takes one, and Delete deletes it.
-    fn keys(&mut self, ctx: &egui::Context) {
+    /// With something typed, Enter takes the first that was found.
+    fn enter(&mut self) {
+        let first = (!self.search.is_empty()).then_some(0);
+        if let Some(id) = self.chosen.or(first).and_then(|at| self.shown.get(at)).map(|shown| shown.id.clone()) {
+            self.take(id);
+        }
+    }
+
+    pub(super) fn bring_into_view(&mut self, at: usize) {
+        let place = places(&self.shown, self.filter == Filter::Images).0[at];
+        self.scroll = self.scroll.min(place.top()).max(place.bottom() - self.high).max(0.0);
+    }
+
+    /// The arrows go through the list while the search box keeps the keyboard. Delete deletes the one they're on, and Enter takes it:
+    /// whether that was pressed is given back, as what's typed in the same moment comes first. If the Tab key went somewhere else, both
+    /// are for whatever is there.
+    fn keys(&mut self, ctx: &egui::Context) -> bool {
         let key = |key| ctx.input_mut(|i| i.consume_key(Default::default(), key));
         let (down, up) = (key(Key::ArrowDown), key(Key::ArrowUp));
-        let enter = key(Key::Enter);
-        let delete = self.chosen.is_some() && key(Key::Delete);
+        let grid = self.filter == Filter::Images;
+        // Until one is chosen, these two are for the letters.
+        let (right, left) = if grid && self.chosen.is_some() { (key(Key::ArrowRight), key(Key::ArrowLeft)) } else { (false, false) };
+        let typing = ctx.memory(|m| m.focused()).is_none_or(|on| on == search_box());
+        let enter = typing && key(Key::Enter);
+        let delete = typing && self.chosen.is_some() && key(Key::Delete);
         if self.shown.is_empty() {
-            return;
+            return enter;
         }
-        let step = if self.filter == Filter::Images { 2 } else { 1 };
-        if down || up {
+        let step = if grid && (down || up) { 2 } else { 1 };
+        if down || up || right || left {
             let last = self.shown.len() - 1;
             let to = match self.chosen {
                 None => 0,
-                Some(at) if down => if at + step <= last { at + step } else { at },
+                Some(at) if down || right => if at + step <= last { at + step } else { at },
                 Some(at) => if at >= step { at - step } else { at },
             };
             self.chosen = Some(to);
-            let place = places(&self.shown, self.filter == Filter::Images).0[to];
-            self.scroll = self.scroll.min(place.top()).max(place.bottom() - self.high).max(0.0);
+            self.bring_into_view(to);
+            // Or they'd take the keyboard somewhere else as well.
+            ctx.memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                if !typing {
+                    m.request_focus(search_box());
+                }
+            });
         }
-        // With something typed, Enter takes the first that was found.
-        let first = (!self.search.is_empty()).then_some(0);
-        if enter && let Some(at) = self.chosen.or(first) {
-            self.take(self.shown[at].id.clone());
-        } else if delete && let Some(at) = self.chosen {
+        if delete && let Some(at) = self.chosen {
             let (id, now) = (self.shown[at].id.clone(), (self.clock)());
             self.attempt(|keeper| keeper.delete(&id, now));
             self.sound(Sound::Delete);
+            self.refresh();
+            // On to the next one, which has its place now.
+            self.chosen = self.chosen.or(Some(at).filter(|at| *at < self.shown.len()));
         }
         if ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
             self.chosen = None;
         }
+        enter
     }
 
     fn search_field(&mut self, ui: &mut egui::Ui, rect: Rect) {

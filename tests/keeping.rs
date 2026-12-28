@@ -2,7 +2,7 @@
 mod common;
 
 use clips::{
-    board::{Format, Memory, Raw, Skip, Taken, Who, take},
+    board::{Board, Format, Held, Memory, Raw, Skip, Taken, Who, take},
     clip::{Body, Filter},
     engine::{Engine, Job, State},
     keeper::{DAY, Keeper, Limits, New},
@@ -188,6 +188,30 @@ fn only_one_copy_of_the_program_has_it_open() {
 }
 
 #[test]
+fn something_that_looks_at_its_files_for_a_moment_is_waited_for() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let folder = Folder::new();
+    open(&folder).add(text("one"), app("Notes"), T).unwrap();
+    let scan = |path: &Path| {
+        let scanner = fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(scanner);
+        })
+    };
+    let scanner = scan(&folder.0.join("in use"));
+    assert_eq!(lines(&open(&folder)), ["one"]);
+    scanner.join().unwrap();
+    fs::write(vault::file(&folder.0), b"nonsense").unwrap();
+    let scanner = scan(&vault::latest(&folder.0));
+    assert_eq!(why(&folder, 1), Broken::Damaged { spare: true });
+    scanner.join().unwrap();
+    let scanner = scan(&vault::latest(&folder.0));
+    vault::go_back(&folder.0, &Pretend(1), T).unwrap();
+    scanner.join().unwrap();
+}
+
+#[test]
 fn a_list_that_something_else_changed_is_put_aside_before_saving() {
     let folder = Folder::new();
     let mut keeper = open(&folder);
@@ -251,6 +275,22 @@ fn text_and_pictures_have_only_so_much_room() {
 }
 
 #[test]
+fn many_pictures_do_not_push_out_text() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.add(text("words"), app("Notes"), T).unwrap();
+    let first = keeper.add(picture(1), app("Paint"), T).unwrap();
+    let Body::Picture { bytes, .. } = keeper.get(&first).unwrap().body else { panic!() };
+    keeper.limits.pictures = bytes + bytes / 2;
+    keeper.add(picture(2), app("Paint"), T).unwrap();
+    assert_eq!(lines(&keeper), ["Image, 60 x 40", "words"]);
+    // Nor the other way round.
+    keeper.limits.text = 12;
+    keeper.add(text("other words"), app("Notes"), T).unwrap();
+    assert_eq!(lines(&keeper), ["other words", "Image, 60 x 40"]);
+}
+
+#[test]
 fn after_thirty_days_they_go_unless_pinned() {
     let folder = Folder::new();
     let mut keeper = open(&folder);
@@ -287,6 +327,26 @@ fn pins_leave_room_for_what_is_new() {
 }
 
 #[test]
+fn more_pins_than_a_lower_limit_leave_room_too() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.limits.count = 12;
+    for words in ["a", "b", "c", "d", "e"] {
+        let id = keeper.add(text(words), app("Notes"), T).unwrap();
+        keeper.pin(&id, true, T).unwrap();
+    }
+    keeper.limits.count = 4;
+    keeper.add(text("new"), app("Notes"), T).unwrap();
+    keeper.add(picture(1), app("Paint"), T).unwrap();
+    assert_eq!(lines(&keeper), ["Image, 60 x 40", "new", "e", "d", "c", "b", "a"]);
+    // One that's bigger than all the room there is leaves no files behind.
+    keeper.limits.pictures = 10;
+    keeper.add(picture(2), app("Paint"), T).unwrap();
+    assert_eq!(lines(&keeper), ["new", "e", "d", "c", "b", "a"]);
+    assert_eq!(fs::read_dir(vault::pictures(&folder.0)).unwrap().count(), 0);
+}
+
+#[test]
 fn search_and_kinds_go_together() {
     let folder = Folder::new();
     let mut keeper = open(&folder);
@@ -299,6 +359,9 @@ fn search_and_kinds_go_together() {
     assert_eq!(found(&keeper, "", Filter::All), [image, plan, "#3F82EE", menu, cafe]);
     assert_eq!(found(&keeper, " FRIDAY ", Filter::All), [plan, menu, cafe]);
     assert_eq!(found(&keeper, "friday café", Filter::All), [cafe]);
+    for typed in ["cafe", "CAFÉ", "cafe\u{301}"] {
+        assert_eq!(found(&keeper, typed, Filter::All), [cafe], "{typed}");
+    }
     assert_eq!(found(&keeper, "friday", Filter::Links), [menu]);
     assert_eq!(found(&keeper, "", Filter::Text), ["#3F82EE", cafe], "colours count as text");
     assert_eq!(found(&keeper, "", Filter::Images), [image]);
@@ -355,6 +418,25 @@ fn a_lost_or_swapped_picture_is_noticed_and_a_repeat_mends_it() {
     assert!(keeper.picture(&a, false).is_none(), "another picture in its place");
     keeper.add(picture(1), app("Paint"), T).unwrap();
     assert!(keeper.picture(&a, false).is_some());
+}
+
+#[test]
+fn accents_are_never_missed_when_searching() {
+    use clips::win::plain;
+    for (text, same) in [("İSTANBUL", "istanbul"), ("Nguye\u{302}\u{303}n Tiếng Việt", "nguyen tieng viet"), ("Ærø, Łódź, straße", "ærø, łodz, straße"), ("日本 が 한글 🔥", "日本 が 한글 🔥"), ("", "")] {
+        assert_eq!(*plain(text), *plain(same), "{text}");
+    }
+    assert_eq!(*plain("Crème Brûlée"), "creme brulee");
+}
+
+#[test]
+fn a_lost_small_picture_is_mended_too() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let id = keeper.add(picture(1), app("Paint"), T).unwrap();
+    fs::remove_file(vault::pictures(&folder.0).join(format!("{id} small.dat"))).unwrap();
+    keeper.add(picture(1), app("Paint"), T).unwrap();
+    assert!(keeper.picture(&id, true).is_some());
 }
 
 #[test]
@@ -463,6 +545,44 @@ fn a_picture_goes_there_and_back_and_trouble_is_told() {
 }
 
 #[test]
+fn what_cannot_be_tidied_is_not_tried_all_the_time() {
+    let (folder, board) = (Folder::new(), Memory::default());
+    open(&folder).add(text("old"), app("Notes"), clips::engine::now() - 31 * DAY).unwrap();
+    let way = folder.0.join("clips.dat.tmp");
+    fs::create_dir(&way).unwrap();
+    let (engine, woken) = engine(&folder, &board);
+    done(&woken);
+    assert!(engine.trouble.lock().unwrap().take().is_some());
+    assert!(woken.recv_timeout(Duration::from_secs(5)).is_err(), "it goes on and on");
+    fs::remove_dir(&way).unwrap();
+    engine.ask(Job::Tidy);
+    done(&woken);
+    assert_eq!(with(&engine, |keeper| keeper.clips().len()), 0);
+}
+
+#[test]
+fn one_copy_that_goes_wrong_is_not_the_end_of_all_copies() {
+    struct Bad;
+    impl Board for Bad {
+        fn hold(&mut self) -> Option<Box<dyn Held + '_>> {
+            panic!("made up")
+        }
+    }
+    let folder = Folder::new();
+    let id = open(&folder).add(text("one"), app("Notes"), clips::engine::now()).unwrap();
+    let (send, woken) = std::sync::mpsc::channel();
+    let engine = Engine::start(folder.0.clone(), &Prefs::default(), Box::new(Pretend(1)), Box::new(Bad), move || {
+        let _ = send.send(());
+    });
+    engine.ask(Job::Copy(id, None));
+    done(&woken);
+    assert!(engine.trouble.lock().unwrap().is_some());
+    engine.ask(Job::New(Taken { raw: Raw::Text("two".into()), source: app("Notes") }));
+    done(&woken);
+    assert_eq!(with(&engine, |keeper| lines(keeper)), ["two", "one"]);
+}
+
+#[test]
 fn a_broken_history_takes_nothing_until_it_is_mended() {
     let (folder, board) = (Folder::new(), Memory::default());
     open(&folder).add(text("one"), app("Notes"), T).unwrap();
@@ -491,6 +611,30 @@ fn settings_survive_and_when_in_doubt_it_is_paused() {
     assert!(Prefs::load(&folder.0).paused);
     fs::write(&file, "nonsense").unwrap();
     assert!(Prefs::load(&folder.0).paused);
+    assert_eq!(fs::read(folder.0.join("settings damaged.json")).unwrap(), b"nonsense");
+}
+
+#[test]
+fn settings_that_something_holds_on_to_are_not_taken_for_none() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let folder = Folder::new();
+    let file = folder.0.join("settings.json");
+    Prefs { count: 100, ..Prefs::default() }.save(&folder.0).unwrap();
+    let hold = || fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let held = hold();
+    let prefs = Prefs::load(&folder.0);
+    assert!(prefs.unread && prefs.paused && prefs.save(&folder.0).is_err() && prefs.reset().save(&folder.0).is_err());
+    // Until it's known what was chosen, nothing is too old or too much.
+    assert_eq!((prefs.limits().days, prefs.limits().count), (0, 2000));
+    drop(held);
+    assert_eq!(Prefs::load(&folder.0).count, 100);
+    // Damaged, but it can't be put aside just now: it isn't written over either.
+    fs::write(&file, "nonsense").unwrap();
+    let held = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+    assert!(Prefs::read(&folder.0).is_err() && Prefs::load(&folder.0).unread);
+    drop(held);
+    let lost = Prefs::load(&folder.0);
+    assert!(lost.paused && !lost.unread && lost.days == 0);
     assert_eq!(fs::read(folder.0.join("settings damaged.json")).unwrap(), b"nonsense");
 }
 

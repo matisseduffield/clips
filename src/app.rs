@@ -188,7 +188,7 @@ impl App {
         let board: Box<dyn Board> = if demo { Box::new(Memory::default()) } else { Box::new(win::Real) };
         let engine = Engine::start(folder, &prefs, Box::new(win::Dpapi) as Box<dyn Guard>, board, move || waker.request_repaint());
         if !demo && !win::watch(engine.jobs.clone(), engine.rules.clone()) {
-            *engine.trouble.lock().unwrap() = Some("Windows won’t say when something’s copied".into());
+            *engine.trouble.lock().unwrap() = Some("Windows won’t report new copies".into());
         }
         let (tell, events) = mpsc::channel();
         let waker = cc.egui_ctx.clone();
@@ -202,19 +202,14 @@ impl App {
             app.pretend();
             app.keep(demo::fill);
         }
-        app.set_keys(app.prefs.keys);
-        platform::open_at_mouse(app.prefs.at_mouse);
-        if app.prefs.hidden && !window.hide_from_capture(true) {
-            app.note = Some("Screenshots can show this".into());
-        }
         let (state, clear) = (app.engine.state.clone(), app.clear_after.clone());
         platform::at_last(move || {
             if clear.load(Relaxed) {
                 Engine::last_clear(&state);
             }
         });
-        app.watch_pause();
-        app.show_icon();
+        app.use_prefs();
+        app.read_again();
         if quietly {
             app.waiting = true;
             window.hide_once_drawn();
@@ -348,7 +343,49 @@ impl App {
         }
     }
 
+    /// Does all that the settings say.
+    fn use_prefs(&mut self) {
+        self.engine.follow(&self.prefs);
+        self.clear_after.store(self.prefs.clear_after, Relaxed);
+        self.set_keys(self.prefs.keys);
+        platform::open_at_mouse(self.prefs.at_mouse);
+        if !(self.hide)(self.window, self.prefs.hidden) && self.prefs.hidden {
+            self.note = Some("Screenshots can show this".into());
+        }
+        self.watch_pause();
+        self.show_icon();
+    }
+
+    /// Something held on to the settings' file at the start. It's looked at again every few seconds until they're there, and only then.
+    fn read_again(&mut self) {
+        if !self.prefs.unread {
+            return;
+        }
+        let Ok(prefs) = Prefs::read(&self.engine.folder) else { return platform::wake_in(5000) };
+        self.prefs = prefs;
+        if platform::anchor().is_none() {
+            platform::set_anchor(self.prefs.anchor);
+        }
+        self.use_prefs();
+        // What the start would have done.
+        if self.prefs.clear_after {
+            let now = (self.clock)();
+            self.attempt(|keeper| keeper.clear(false, now));
+        }
+        self.engine.ask(Job::Tidy);
+    }
+
     fn keep_prefs(&mut self) {
+        if self.prefs.unread {
+            // What was just pressed is let go: nothing counts before it's known what was chosen.
+            self.prefs = Prefs::not_yet();
+            self.read_again();
+            if self.prefs.unread {
+                self.use_prefs();
+                self.note = self.prefs.save(&self.engine.folder).err();
+            }
+            return;
+        }
         *self.engine.rules.lock().unwrap() = self.prefs.rules();
         self.clear_after.store(self.prefs.clear_after, Relaxed);
         if let Err(why) = self.prefs.save(&self.engine.folder) {
@@ -428,6 +465,7 @@ impl App {
                     self.closed = false;
                     self.front = if keyed { platform::before() } else { None };
                     self.settings = None;
+                    self.read_again();
                     self.watch_pause();
                     motion::settle(false);
                     self.free = platform::free_height();
@@ -442,7 +480,7 @@ impl App {
                     }
                     self.sound(Sound::Open);
                     let here = platform::anchor();
-                    if self.prefs.anchor != here {
+                    if self.prefs.anchor != here && !self.prefs.unread {
                         self.prefs.anchor = here;
                         self.keep_prefs();
                     }
@@ -459,7 +497,11 @@ impl App {
                     self.close();
                     self.vanish();
                 }
-                Event::Due => self.watch_pause(),
+                Event::Back => keys::again(),
+                Event::Due => {
+                    self.read_again();
+                    self.watch_pause();
+                }
                 #[cfg(feature = "demo")]
                 Event::Asked(what) => self.asked(ctx, what),
                 // The real one takes no orders.
@@ -539,9 +581,15 @@ impl App {
             Some(before) if self.page == Page::History && !self.unseen && (&before.search, before.pinned_top) == (&made.search, made.pinned_top) => self.shift_to(&shown, before.filter, made.filter),
             _ => history::Shift::default(),
         };
+        // The arrows stay on the same copy, wherever it is now.
+        let on = self.chosen.and_then(|at| self.shown.get(at)).and_then(|was| shown.iter().position(|next| next.id == was.id));
         self.shown = shown;
         self.made = Some(made);
-        self.chosen = self.chosen.filter(|at| *at < self.shown.len());
+        if on != std::mem::replace(&mut self.chosen, on)
+            && let Some(at) = on
+        {
+            self.bring_into_view(at);
+        }
     }
 
     /// Puts one back on the clipboard and gets out of the way. If keys opened this, it then goes straight to where they were pressed.
@@ -565,6 +613,7 @@ impl App {
     fn close(&mut self) {
         if self.settings.take().is_some() {
             self.put_away();
+            self.closed = true;
             self.window.gather();
             self.page = Page::History;
         } else if !self.leaving && !self.unseen && !motion::calm() && (self.visible)(self.window) {
@@ -576,6 +625,18 @@ impl App {
             self.closed = true;
             self.window.hide();
         }
+    }
+
+    /// The bar and Alt + F4 can ask any window to close. That's for the window: the program goes on, or nothing would be kept any more.
+    fn asked_to_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.settings.is_none() && !self.closed && !self.leaving {
+            self.give_back();
+        }
+        self.close();
     }
 
     /// The end of closing.
@@ -598,6 +659,7 @@ impl App {
         self.search.zeroize();
         self.faces.clear();
         self.programs.clear();
+        self.asked = None;
         self.front = None;
     }
 
@@ -665,6 +727,10 @@ impl App {
         }
         if back {
             self.step_back(&ctx);
+        }
+        // Without a fade it has gone by now, and drawing it would fetch everything again.
+        if self.closed {
+            return;
         }
         // How much of it is there, from 0 to 1. Opened again while it goes, it turns round.
         let open = if self.unseen { 0.0 } else { motion::travel(&ctx, opening(), f32::from(u8::from(!self.leaving)), if self.leaving { LEAVE } else { motion::SMOOTH }) };
@@ -756,6 +822,7 @@ impl eframe::App for App {
     /// Also runs while the popup is hidden.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.take_events(ctx);
+        self.asked_to_close(ctx);
         self.hear_new();
     }
 

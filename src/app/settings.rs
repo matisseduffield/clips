@@ -38,6 +38,17 @@ pub enum Ask {
     Reset { gone: usize },
 }
 
+impl Ask {
+    /// The button that does it.
+    fn yes(self) -> &'static str {
+        match self {
+            Self::Fewer { .. } => "Delete",
+            Self::Clear { .. } => "Clear",
+            Self::Reset { .. } => "Reset",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub section: Section,
@@ -134,6 +145,9 @@ impl App {
         // Whatever went wrong before has been read by the time something else is pressed.
         if ctx.input(|i| i.pointer.any_pressed()) {
             self.note = None;
+        }
+        if let Some(ask) = self.asks() {
+            keep_focus(&ctx, ask);
         }
         self.sidebar(ui, all.with_max_x(SIDE));
         let Some(settings) = self.settings else { return };
@@ -367,6 +381,8 @@ impl App {
         }
         (self.prefs.days, self.prefs.count) = (days, count);
         self.changed();
+        // The next one to go may have to go sooner than was worked out.
+        self.engine.ask(Job::Tidy);
     }
 
     /// What's over the limits goes now, and the next time is worked out again.
@@ -634,12 +650,13 @@ impl App {
         }
         ui.painter().rect_filled(all, 0.0, Color32::from_black_alpha((150.0 * there) as u8));
         let go = |gone: usize| if gone == 0 { "Your copies stay.".to_owned() } else { format!("{} will be deleted.", copies(gone)) };
-        let (question, words, yes) = match ask {
-            Ask::Fewer { gone, .. } => ("Keep fewer copies?", go(gone), "Delete"),
-            Ask::Clear { pinned_too: true } => ("Clear history?", "Everything goes, for good.".into(), "Clear"),
-            Ask::Clear { .. } => ("Clear history?", "Pinned copies stay.".into(), "Clear"),
-            Ask::Reset { gone } => ("Reset settings?", go(gone), "Reset"),
+        let (question, words) = match ask {
+            Ask::Fewer { gone, .. } => ("Keep fewer copies?", go(gone)),
+            Ask::Clear { pinned_too: true } => ("Clear history?", "Everything goes, for good.".into()),
+            Ask::Clear { .. } => ("Clear history?", "Pinned copies stay.".into()),
+            Ask::Reset { gone } => ("Reset settings?", go(gone)),
         };
+        let yes = ask.yes();
         let switch = matches!(ask, Ask::Clear { .. });
         let sheet = Rect::from_center_size(all.center(), vec2(320.0, if switch { 190.0 } else { 144.0 })).translate(vec2(0.0, motion::near(&ctx, 8.0 * (1.0 - there))));
         let part = &fade(ui, "asked", there);
@@ -795,9 +812,28 @@ fn icon_button(ui: &egui::Ui, middle: Pos2, icon: Icon, says: &str) -> Response 
     answer
 }
 
+/// While something is asked, the Tab key stays with the question, as nothing behind it can be pressed.
+fn keep_focus(ctx: &egui::Context, ask: Ask) {
+    let (switch, buttons) = (line_id(Icon::Bin, RED), ["Cancel", ask.yes()].map(button_id));
+    let first = if matches!(ask, Ask::Clear { .. }) { switch } else { buttons[0] };
+    ctx.memory_mut(|m| {
+        if m.focused().is_some_and(|on| on != first && !buttons.contains(&on)) {
+            m.request_focus(first);
+        }
+    });
+}
+
+fn button_id(words: &str) -> Id {
+    Id::unique(("settings button", words))
+}
+
+fn line_id(icon: Icon, colour: Color32) -> Id {
+    Id::unique(("line", icon, colour.to_array()))
+}
+
 /// A button with round ends.
 fn button(ui: &egui::Ui, rect: Rect, words: &str, kind: Kind) -> bool {
-    let answer = press(ui, rect, Id::unique(("settings button", words)), words);
+    let answer = press(ui, rect, button_id(words), words);
     let lit = near(ui.ctx(), &answer);
     let down = motion::turn(ui.ctx(), answer.id.with("down"), answer.is_pointer_button_down_on(), 0.08);
     let (fill, ink) = match kind {
@@ -842,7 +878,7 @@ fn ending(ui: &egui::Ui, rect: Rect, what: &End, id: Id, lit: f32) {
 
 /// One line of a card that can be pressed.
 fn line(ui: &egui::Ui, rect: Rect, line: &Line) -> Response {
-    let answer = press(ui, rect, Id::unique(("line", line.icon, line.colour.to_array())), line.words);
+    let answer = press(ui, rect, line_id(line.icon, line.colour), line.words);
     let lit = near(ui.ctx(), &answer);
     glow(ui.painter(), rect.shrink(4.0), 9, white(12), lit);
     focused(ui.painter(), rect.shrink(4.0), 9.0, &answer);

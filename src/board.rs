@@ -237,13 +237,13 @@ fn read(held: &mut dyn Held, formats: &[Format], rules: &Rules) -> Result<Raw, S
     if formats.contains(&Format::Text)
         && let Some(bytes) = get(Format::Text, 2 * MOST_TEXT + 2)?
     {
-        let text = crate::shapes::text(&bytes);
+        let mut text = Zeroizing::new(crate::shapes::text(&bytes));
         if text.len() > MOST_TEXT {
             return Err(Skip::TooBig);
         }
         if !text.trim().is_empty() {
             let wanted = if crate::clip::is_link(&text) { rules.links } else { rules.text };
-            let text = if rules.trim { text.trim().to_owned() } else { text };
+            let text = if rules.trim { text.trim().to_owned() } else { std::mem::take(&mut *text) };
             return if wanted { Ok(Raw::Text(text)) } else { Err(Skip::Nothing) };
         }
     }
