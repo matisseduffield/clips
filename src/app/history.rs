@@ -161,7 +161,7 @@ impl App {
 
     fn noted(&self) -> bool {
         // An empty history says it by itself.
-        self.note.is_some() || self.prefs.paused && !(self.shown.is_empty() && self.search.is_empty() && self.filter == Filter::All)
+        self.note.is_some() || self.missed.is_some() || self.prefs.paused && !(self.shown.is_empty() && self.search.is_empty() && self.filter == Filter::All)
     }
 
     pub(super) fn history_high(&self) -> f32 {
@@ -495,15 +495,17 @@ impl App {
     }
 
     fn draw_note(&mut self, ui: &egui::Ui, rect: Rect) {
-        let (words, press) = match &self.note {
+        let told = self.note.as_ref().or(self.missed.as_ref());
+        let colour = if told.is_some() { AMBER } else { QUIET };
+        let (words, press) = match told {
             Some(note) => (note.clone(), "OK"),
             None => ("Paused".to_owned(), "Resume"),
         };
         ui.painter().rect_filled(rect, CornerRadius::same(10), CARD);
         let wide = button_width(ui.painter(), press) - 8.0;
-        write(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), cut(ui.painter(), &words, medium(13.0), INSIDE - wide - 28.0, if self.note.is_some() { AMBER } else { QUIET }));
+        write(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), cut(ui.painter(), &words, medium(13.0), INSIDE - wide - 28.0, colour));
         if button(ui, Rect::from_min_size(rect.right_top() + vec2(-4.0 - wide, 4.0), vec2(wide, NOTE - 8.0)), press, Kind::Quiet) {
-            if self.note.take().is_none() {
+            if self.note.take().or_else(|| self.missed.take()).is_none() {
                 self.pause(false);
             }
         }

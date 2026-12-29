@@ -3,7 +3,7 @@ members = [".", "popup", "renew"]
 
 [package]
 name = "clips"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version = "1.95"
 description = "What you've copied, searchable and locked"

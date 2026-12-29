@@ -131,6 +131,35 @@ fn a_copy_that_can_only_be_looked_at_late_is_still_whose_it_was() {
 }
 
 #[test]
+fn another_programs_copy_is_left_alone_near_a_secret_keeper_and_said_so() {
+    let words = text("Hello");
+    let stash = || Who::App(app("Stash"));
+    // It's known to be from Notes, but Stash was there just before.
+    left_alone(&[(Format::Text, &words)], notes(), &[stash(), notes()], Skip::Near("Stash"));
+    left_alone(&[(Format::Text, &words)], notes(), &[Who::App(app("Swap")), notes()], Skip::Near("Swap"));
+    // Nobody said whose it is, or it's from Stash: whoever did that knows why it isn't here.
+    left_alone(&[(Format::Text, &words)], Who::Nobody, &[stash(), notes()], Skip::Ignored);
+    left_alone(&[(Format::Text, &words)], stash(), &[notes()], Skip::Ignored);
+    left_alone(&[(Format::Text, &words)], notes(), &[notes(), stash()], Skip::Ignored);
+    assert_eq!(Skip::Near("Stash").news().as_deref(), Some("Stash was open. Copy it again"));
+    for quiet in [Skip::Private, Skip::Ignored, Skip::Ours, Skip::Nothing] {
+        assert_eq!(quiet.news(), None);
+    }
+}
+
+#[test]
+fn someone_named_twice_is_there_once() {
+    let mut fronts = Fronts::default();
+    for now in [0, 500, 900] {
+        fronts.came(Who::App(app("Stash")), now);
+    }
+    fronts.came(notes(), 1000);
+    fronts.came(notes(), 1500);
+    assert_eq!(fronts.lately(1000 + LATELY, 0).len(), 2);
+    assert_eq!(fronts.lately(1001 + LATELY, 0), [notes()], "it left when Notes came, not when that was said again");
+}
+
+#[test]
 fn a_busy_clipboard_is_waited_for_but_not_for_ever() {
     let (mut gone, mut tries) = (40u64, 0);
     while let Some(next) = wait(tries, gone) {

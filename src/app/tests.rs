@@ -1085,6 +1085,23 @@ fn a_pick_that_fails_is_said_at_once() {
 }
 
 #[test]
+fn a_copy_that_was_left_out_is_said_once() {
+    use clips::board::Skip;
+    let mut s = Screen::full(1.0);
+    let miss = |s: &Screen, at| *s.app.engine.missed.lock().unwrap() = Some((Skip::Near("Stash"), at));
+    miss(&s, NOW - 60);
+    s.open(false);
+    assert!(s.has("Stash was open. Copy it again"));
+    s.press("OK");
+    assert!(!s.has("Stash was open. Copy it again"));
+    s.open(false);
+    assert!(!s.has("Stash was open. Copy it again"));
+    miss(&s, NOW - 601);
+    s.open(false);
+    assert!(!s.has("Stash was open. Copy it again"), "nobody's looking for it any more");
+}
+
+#[test]
 fn words_stay_inside_and_never_cross() {
     let mut s = Screen::full(1.0);
     s.app.keep(|keeper| {

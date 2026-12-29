@@ -125,6 +125,8 @@ pub struct App {
     textures: HashMap<String, Option<TextureHandle>>,
     /// Something went wrong, in words.
     note: Option<String>,
+    /// A copy was left alone, and why. Said once, the next time the popup opens.
+    missed: Option<String>,
     /// Clearing takes the pinned ones too.
     pinned_too: bool,
     /// Programs on the page of ignored ones.
@@ -199,7 +201,7 @@ impl App {
         let engine = Engine::start_in(Box::new(win::Session(r"Software\Clips, until signing out")), folder, &prefs, Box::new(win::Dpapi) as Box<dyn Guard>, board, move || waker.request_repaint());
         #[cfg(feature = "demo")]
         let engine = Engine::start(folder, &prefs, Box::new(win::Dpapi) as Box<dyn Guard>, board, move || waker.request_repaint());
-        if !demo && !win::watch(engine.jobs.clone(), engine.rules.clone()) {
+        if !demo && !win::watch(engine.jobs.clone(), engine.rules.clone(), engine.missed.clone()) {
             *engine.trouble.lock().unwrap() = Some("Windows won’t report new copies".into());
         }
         let (tell, events) = mpsc::channel();
@@ -271,6 +273,7 @@ impl App {
             chosen: None,
             textures: HashMap::new(),
             note: None,
+            missed: None,
             pinned_too: false,
             programs: Vec::new(),
             asked: None,
@@ -571,6 +574,9 @@ impl App {
         self.search.zeroize();
         ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(history::search_box()));
         self.filter = Filter::All;
+        // By then nobody's looking for it any more.
+        let now = (self.clock)();
+        self.missed = self.engine.missed.lock().unwrap().take().filter(|(_, at)| now.saturating_sub(*at) < 600).and_then(|(why, _)| why.news());
         self.turn_to(ctx, page);
         self.refresh();
         self.settle_height();
@@ -723,6 +729,7 @@ impl App {
         self.faces.clear();
         self.programs.clear();
         self.asked = None;
+        self.missed = None;
         self.front = None;
     }
 

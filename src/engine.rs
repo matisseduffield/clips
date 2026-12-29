@@ -1,7 +1,7 @@
 //! Puts it all together: one thread hears of copies, another keeps them, and the popup looks at what's there.
 
 use crate::{
-    board::{Board, Format, Raw, Rules, Taken},
+    board::{Board, Format, Raw, Rules, Skip, Taken},
     clip::Body,
     clock::{Clock, Look},
     keeper::{Keeper, New},
@@ -45,6 +45,8 @@ pub struct Engine {
     pub trouble: Arc<Mutex<Option<String>>>,
     /// What can't wait until someone looks: what it is, and why.
     pub aloud: Arc<Mutex<Option<(&'static str, String)>>>,
+    /// Why the last copy was left alone, and when, if it was. Never what it was.
+    pub missed: Arc<Mutex<Option<(Skip, u64)>>>,
     /// How many copies were kept since the start.
     pub heard: Arc<AtomicU64>,
     pub jobs: SyncSender<Job>,
@@ -147,7 +149,7 @@ impl Engine {
         let heard = Arc::new(AtomicU64::new(0));
         let worker = Worker { folder: folder.clone(), wanted: wanted.clone(), state: state.clone(), trouble: trouble.clone(), aloud: aloud.clone(), rules: rules.clone(), heard: heard.clone(), board, clock: Clock::new(clock), early: Vec::new(), tries: 0, told: false };
         std::thread::spawn(move || worker.run(&todo, wake));
-        Self { folder, state, rules, wanted, trouble, aloud, heard, jobs }
+        Self { folder, state, rules, wanted, trouble, aloud, missed: Arc::default(), heard, jobs }
     }
 
     /// Goes by these settings from now on. What's too old by them goes with the next `Job::Tidy` or copy.

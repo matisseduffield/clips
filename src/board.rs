@@ -83,6 +83,8 @@ pub enum Skip {
     Private,
     /// From a program that's ignored.
     Ignored,
+    /// From another program, but this one, which keeps secrets, was in front just before. It could still be a secret that was passed on.
+    Near(&'static str),
     /// Something about it couldn't be found out, so it may be private.
     Unsure,
     Ours,
@@ -131,9 +133,26 @@ impl Rules {
     }
 }
 
-/// Whether this is one of those whose copies are never kept.
+/// Which of those whose copies are never kept this is.
+fn keeper(who: &Who) -> Option<&'static str> {
+    let Who::App(source) = who else { return None };
+    NEVER.iter().find(|(file, name)| source.exe() == *file || source.name.eq_ignore_ascii_case(name)).map(|(_, name)| *name)
+}
+
 fn secret(who: &Who) -> bool {
-    matches!(who, Who::App(source) if NEVER.iter().any(|(file, name)| source.exe() == *file || source.name.eq_ignore_ascii_case(name)))
+    keeper(who).is_some()
+}
+
+impl Skip {
+    /// What to tell about a copy that someone may be waiting for. None if they'd expect it to be left alone.
+    pub fn news(self) -> Option<String> {
+        match self {
+            Self::Near(name) => Some(format!("{name} was open. Copy it again")),
+            Self::Unsure | Self::Busy => Some("Missed one. Copy it again".into()),
+            Self::TooBig => Some("One copy was too big".into()),
+            Self::Private | Self::Ignored | Self::Ours | Self::Nothing => None,
+        }
+    }
 }
 
 /// Who was in front, and since when. Only what may still matter is kept.
@@ -147,7 +166,9 @@ pub const LONGEST: u64 = 30_000;
 
 impl Fronts {
     pub fn came(&mut self, who: Who, now: u64) {
-        self.0.push((who, now));
+        if self.0.last().is_none_or(|last| last.0 != who) {
+            self.0.push((who, now));
+        }
         self.forget(now);
     }
 
@@ -227,12 +248,11 @@ pub fn take(board: &mut dyn Board, rules: &Rules, lately: &[Who], me: &str) -> R
     if *front == Who::Nobody || owner == Who::Unknown || lately.contains(&Who::Unknown) {
         return Err(Skip::Unsure);
     }
-    for who in lately.iter().chain([&owner]) {
-        if let Who::App(source) = who
-            && rules.ignores(source)
-        {
-            return Err(Skip::Ignored);
-        }
+    let ignored = |who: &Who| matches!(who, Who::App(source) if rules.ignores(source));
+    if ignored(&owner) || lately.iter().any(ignored) {
+        // Whoever put it there said so, and it's none of those.
+        let other = matches!(owner, Who::App(_)) && !ignored(&owner) && !ignored(front);
+        return Err(lately.iter().find_map(keeper).filter(|_| other).map_or(Skip::Ignored, Skip::Near));
     }
     let source = match (&owner, front) {
         (Who::App(source), _) | (_, Who::App(source)) => source.clone(),

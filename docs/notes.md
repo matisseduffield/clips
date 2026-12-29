@@ -16,6 +16,14 @@ A searchable history of what's been copied, in a popup above the taskbar. Works 
 
 Anything marked as private by the program it came from, anything from Stash or Swap (or copied while one of them is in front, or was within the last two seconds, or up to 30 if that's chosen), and anything from an app on the ignore list. If another program is using the clipboard, a copy is waited for, up to half a minute (`wait` in `src/board.rs`), and everyone who was in front until then counts.
 
+Windows says that a window comes to the front as soon as it asks to, even if it's then refused, and never takes that back. Up to 0.3.2 a Stash that opened without getting the front could therefore count as in front long after it had closed, and every copy was left alone until someone changed windows. Windows also says nothing when the same window is shown a second time. So the window it named last is followed until it can't be seen any more, and again when it's shown (`follow` and `settle` in `src/win.rs`).
+
+A copy that someone may be waiting for, but that was left alone, is mentioned once under the list the next time the popup opens within ten minutes (`news` in `src/board.rs`): that Stash or Swap was open, that it was too big, or that it couldn't be read. Nothing about the copy itself is kept, and nothing's said about copies marked as private or from an ignored app.
+
+## Holding the clipboard
+
+The clipboard is opened with a window of Clips named as the one that has it, so that nothing else opens it at the same moment. Up to 0.3.2 a copy was lost now and then when something else read the clipboard just then. Inside Clips it's one at a time (`Hold` in `src/win.rs`).
+
 ## Limits
 
 500 copies and 30 days unless something else is chosen, 8 MB of text, 256 MB of images. Pinned copies stay. Nothing goes because of its age until the clock has been steady for ten minutes, as a PC may start with a wrong one (`src/clock.rs`). A damaged history is put aside, never written over. Nor are the settings: if something holds on to their file at the start, nothing is kept and nothing goes until they've been read, which is tried every five seconds (`read_again` in `src/app.rs`). A history that something holds on to, or whose key Windows won't open yet, is tried again as well: after five seconds, then less and less often, and whenever something is copied or the popup opens (`open_late` in `src/engine.rs`).

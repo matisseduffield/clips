@@ -7,10 +7,10 @@ use crate::{
     vault::Guard,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     ptr,
-    sync::{Arc, Mutex, OnceLock, mpsc::SyncSender},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic::{AtomicPtr, Ordering::Relaxed}, mpsc::SyncSender},
     time::Duration,
 };
 use windows_sys::Win32::{
@@ -103,16 +103,23 @@ fn number(format: Format) -> Option<u32> {
 
 pub struct Real;
 
-struct Hold;
+/// This program's own window, once there is one. With its name on it nothing else opens the clipboard
+/// meanwhile, so that it can be read to the end.
+static EAR: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(ptr::null_mut());
+/// The same goes for two that name the same window, so in here it's one at a time.
+static ONE: Mutex<()> = Mutex::new(());
+
+struct Hold(#[allow(dead_code)] MutexGuard<'static, ()>);
 
 impl Hold {
     fn new() -> Option<Self> {
+        let mut one = Some(ONE.lock().unwrap_or_else(PoisonError::into_inner));
         // Another program may be using it for a moment.
         (0..10).find_map(|attempt| {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            (unsafe { OpenClipboard(ptr::null_mut()) } != 0).then(|| Self)
+            if unsafe { OpenClipboard(EAR.load(Relaxed)) } != 0 { one.take().map(Self) } else { None }
         })
     }
 }
@@ -437,6 +444,7 @@ impl crate::engine::Session for Session {
 struct Watch {
     jobs: SyncSender<Job>,
     rules: Arc<Mutex<Rules>>,
+    missed: Arc<Mutex<Option<(Skip, u64)>>>,
     me: String,
     /// Windows counts every change of the clipboard. This is the last one looked at.
     seen: u32,
@@ -451,20 +459,32 @@ thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
     /// Apart from the rest, which is taken out during a look: whoever comes to the front then mustn't be missed.
     static FRONTS: RefCell<Fronts> = RefCell::default();
+    static FOLLOWED: Cell<Followed> = const { Cell::new(Followed { window: ptr::null_mut(), hook: ptr::null_mut(), ear: ptr::null_mut() }) };
+}
+
+/// The window Windows named last as the one in front, and what hears of it being shown and hidden.
+#[derive(Clone, Copy)]
+struct Followed {
+    window: HWND,
+    hook: HWINEVENTHOOK,
+    /// This program's own, for the timer.
+    ear: HWND,
 }
 
 const LOOK: usize = 1;
+/// A hidden window was still in front, so it's looked at again.
+const SETTLE: usize = 2;
 /// Everyone in front has been heard of by then, and programs that write in several steps are done.
 const SOON: u32 = 40;
 
 /// Listens from now on, for as long as the program runs. What's on the clipboard already isn't looked at. Windows says when there's
 /// something, so nothing runs in between. False if Windows wouldn't have it: without knowing who's in front, nothing may be kept.
-pub fn watch(jobs: SyncSender<Job>, rules: Arc<Mutex<Rules>>) -> bool {
+pub fn watch(jobs: SyncSender<Job>, rules: Arc<Mutex<Rules>>, missed: Arc<Mutex<Option<(Skip, u64)>>>) -> bool {
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
         let me = std::env::current_exe().ok().and_then(|path| Some(path.file_name()?.to_string_lossy().to_lowercase())).unwrap_or_default();
         came(in_front());
-        WATCH.set(Some(Watch { jobs, rules, me, seen: GetClipboardSequenceNumber(), at: 0, tries: 0, around: Default::default() }));
+        WATCH.set(Some(Watch { jobs, rules, missed, me, seen: GetClipboardSequenceNumber(), at: 0, tries: 0, around: Default::default() }));
         let class = wide("ClipsListener");
         let mut kind: WNDCLASSW = std::mem::zeroed();
         kind.lpfnWndProc = Some(heard);
@@ -472,6 +492,8 @@ pub fn watch(jobs: SyncSender<Job>, rules: Arc<Mutex<Rules>>) -> bool {
         kind.lpszClassName = class.as_ptr();
         RegisterClassW(&kind);
         let window = CreateWindowExW(0, class.as_ptr(), ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, ptr::null_mut(), kind.hInstance, ptr::null());
+        EAR.store(window, Relaxed);
+        FOLLOWED.set(Followed { ear: window, ..FOLLOWED.get() });
         let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, ptr::null_mut(), Some(came_to_front), 0, 0, WINEVENT_OUTOFCONTEXT);
         let works = !window.is_null() && !hook.is_null() && named().is_some() && AddClipboardFormatListener(window) != 0;
         let _ = send.send(works);
@@ -497,6 +519,57 @@ fn came(who: Who) {
 
 unsafe extern "system" fn came_to_front(_: HWINEVENTHOOK, _: u32, window: HWND, _: i32, _: i32, _: u32, _: u32) {
     came(if window.is_null() { Who::Nobody } else { who(window) });
+    follow(window);
+}
+
+/// Windows says that a window comes to the front as soon as it asks to, even if it's then refused, and never takes that back. Nor does
+/// it say so twice in a row for the same one, also if it has been hidden in between. So the one it named last is followed: it counts as
+/// in front for as long as it can be seen, and again whenever it's shown.
+fn follow(window: HWND) {
+    let before = FOLLOWED.get();
+    if before.window == window {
+        return settle();
+    }
+    unsafe {
+        if !before.hook.is_null() {
+            UnhookWinEvent(before.hook);
+        }
+        let mut process = 0;
+        let thread = if window.is_null() { 0 } else { GetWindowThreadProcessId(window, &mut process) };
+        // Nought would be for every program there is.
+        let hook = if thread == 0 || process == 0 { ptr::null_mut() } else { SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, ptr::null_mut(), Some(came_or_went), process, thread, WINEVENT_OUTOFCONTEXT) };
+        FOLLOWED.set(Followed { window, hook, ..before });
+    }
+    // It may have gone before that.
+    settle();
+}
+
+unsafe extern "system" fn came_or_went(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW || child != 0 || window != FOLLOWED.get().window {
+        return;
+    }
+    if event == EVENT_OBJECT_SHOW {
+        came(who(window));
+    } else {
+        settle();
+    }
+}
+
+/// If the one that's followed can't be seen, whoever is really in front is, from now on.
+fn settle() {
+    let Followed { window, hook, ear } = FOLLOWED.get();
+    unsafe {
+        let there = !window.is_null() && IsWindow(window) != 0;
+        // One that can't be heard of could be shown again without a word, so then it goes on counting.
+        if there && (hook.is_null() || IsWindowVisible(window) != 0) {
+            return;
+        }
+        if there && GetForegroundWindow() == window {
+            SetTimer(ear, SETTLE, 100, None);
+        } else {
+            came(in_front());
+        }
+    }
 }
 
 unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -504,6 +577,10 @@ unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM
         WM_CLIPBOARDUPDATE => {
             WATCH.with_borrow_mut(|watch| watch.as_mut().map(|watch| (watch.at, watch.tries) = (unsafe { GetTickCount64() }, 0)));
             unsafe { SetTimer(window, LOOK, SOON, None) };
+        }
+        WM_TIMER if w == SETTLE => {
+            unsafe { KillTimer(window, SETTLE) };
+            settle();
         }
         WM_TIMER if w == LOOK => {
             unsafe { KillTimer(window, LOOK) };
@@ -546,7 +623,9 @@ impl Watch {
             Ok(taken) => {
                 // If there's no room, something copies faster than anyone could read.
                 let _ = self.jobs.try_send(Job::New(taken));
+                *self.missed.lock().unwrap() = None;
             }
+            Err(why) if why.news().is_some() => *self.missed.lock().unwrap() = Some((why, crate::engine::now())),
             Err(_) => {}
         }
         self.seen = number;

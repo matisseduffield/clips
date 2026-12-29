@@ -212,6 +212,11 @@ fn pictures() {
             s.app.note = Some("Another app is using the clipboard".into());
             s.wait(0.1);
             save("25 trouble", &s);
+            s.app.pause(false);
+            s.app.note = None;
+            *s.app.engine.missed.lock().unwrap() = Some((clips::board::Skip::Near("Stash"), tests::NOW));
+            s.open(false);
+            save("26 left out", &s);
         });
         all.spawn(|| {
             let mut s = Screen::empty(SCALE);
