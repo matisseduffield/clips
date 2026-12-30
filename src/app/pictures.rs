@@ -129,7 +129,7 @@ fn pictures() {
     std::fs::create_dir_all(&folder).unwrap();
     const SCALE: f32 = 2.0;
     let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), SCALE, WALL).save(folder.join(format!("{name}.png"))).unwrap();
-    let list = |at: usize, x: f32| pos2(ROOM + x, ROOM + 94.0 + OPTION * (at as f32 + 0.5));
+    let list = |at: usize, x: f32| pos2(ROOM + x, ROOM + 48.0 + OPTION * (at as f32 + 0.5));
     let full = || Screen::full(SCALE);
     std::thread::scope(|all| {
         all.spawn(|| {
@@ -159,13 +159,44 @@ fn pictures() {
             s.click(list(2, 279.0));
             s.point(list(2, 279.0));
             save("03 pinned", &s);
-            s.point(pos2(ROOM + 100.0, ROOM + 94.0 + 4.0 * OPTION + 50.0));
+            s.point(pos2(ROOM + 100.0, ROOM + 48.0 + 4.0 * OPTION + 50.0));
             save("04 image pointed at", &s);
             for _ in 0..20 {
                 s.wheel(-1.0);
             }
             s.wait(0.5);
             save("05 scrolled to the end", &s);
+            for (at, words, name) in [(0, "Thanks", "text"), (1, "maps", "link"), (2, "Harbour", "files"), (3, "#3F", "colour")] {
+                for keys in [false, true] {
+                    let mut s = full();
+                    s.open(false);
+                    if keys {
+                        s.app.front = Some(Front::nobody());
+                    }
+                    s.write(words);
+                    s.other_click(list(0, 100.0));
+                    s.wait(0.5);
+                    save(&format!("3{at} opened {name}{}", if keys { " by the keys" } else { "" }), &s);
+                }
+            }
+            for at in 0..4 {
+                let mut s = full();
+                s.press("Images");
+                s.other_click(pos2(ROOM + if at % 2 == 0 { 70.0 } else { 200.0 }, ROOM + if at < 2 { 90.0 } else { 200.0 }));
+                s.sharp();
+                save(&format!("35 opened image {at}"), &s);
+            }
+            let mut s = full();
+            let long = "The lighthouse opens at ten, and the last boat back leaves at half past four. Bring warm clothes, as it’s windy up there even in July.\n\n".repeat(12);
+            s.app.keep(|keeper| keeper.add(clips::keeper::New::Text(long), demo::source("Notes"), tests::NOW).map(drop));
+            s.wait(0.5);
+            s.other_click(list(0, 100.0));
+            s.wait(0.5);
+            save("36 opened long", &s);
+            s.point(pos2(ROOM + 100.0, ROOM + 150.0));
+            s.wheel(-2.0);
+            s.wait(0.5);
+            save("37 opened long, further down", &s);
         });
         all.spawn(|| {
             let mut s = full();
@@ -175,7 +206,7 @@ fn pictures() {
                 save(&format!("{:02} {}", at + 6, name.to_lowercase()), &s);
             }
             s.press("Images");
-            s.point(pos2(ROOM + 70.0, ROOM + 140.0));
+            s.point(pos2(ROOM + 70.0, ROOM + 94.0));
             save("08b images pointed at", &s);
             s.press("All");
             s.write("lighthouse");
@@ -278,7 +309,7 @@ fn moving_pictures() {
         }
         all.save(folder.join(format!("Moving, {name}.png"))).unwrap();
     };
-    let row = |at: usize, x: f32| pos2(ROOM + x, ROOM + 94.0 + OPTION * (at as f32 + 0.5));
+    let row = |at: usize, x: f32| pos2(ROOM + x, ROOM + 48.0 + OPTION * (at as f32 + 0.5));
     let popup = |s: &Screen| Rect::from_min_size(Pos2::ZERO, s.size());
     let copy = |s: &Screen, words: &str| s.app.keep(|keeper| keeper.add(clips::keeper::New::Text(words.into()), demo::source("Notes"), tests::NOW + 1).map(drop)).unwrap().unwrap();
     let press = |s: &mut Screen, key| s.frame(vec![E::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
@@ -351,4 +382,17 @@ fn moving_pictures() {
             strip("a question, going", &mut s, 5, 2, all.with_min_x(192.0));
         });
     });
+}
+
+/// Copies with letters that only Windows' own fonts have.
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn letters_from_windows() {
+    let folder = PathBuf::from(std::env::var_os("CLIPS_PICTURES").expect("CLIPS_PICTURES says where they go"));
+    let mut s = Screen::full(2.0);
+    let copies = ["See you at 8 \u{1F600}", "\u{1F355} Pizza night \u{1F964}", "Great job \u{1F44F}\u{1F3FD}\u{2B50}", "Family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} trip \u{2708}\u{FE0F}", "Melting \u{1FAE0} in the sun \u{2600}\u{FE0F}", "Love it \u{2764}\u{FE0F}"];
+    s.app.keep(|keeper| copies.iter().zip(0..).for_each(|(words, at)| drop(keeper.add(clips::keeper::New::Text((*words).into()), demo::source("Notes"), tests::NOW + at).unwrap())));
+    s.open(false);
+    s.wait(0.5);
+    s.paper.draw(&s.ctx, s.size(), 2.0, WALL).save(folder.join("letters.png")).unwrap();
 }

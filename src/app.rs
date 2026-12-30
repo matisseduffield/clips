@@ -4,6 +4,7 @@
 use clips::{
     NAME,
     board::{Board, Memory},
+    caret,
     clip::{Body, Filter, Source},
     drawing,
     engine::{self, Engine, Job, State},
@@ -19,8 +20,8 @@ use eframe::egui::{self, Color32, CornerRadius, Id, Key, Pos2, Rect, TextureHand
 use popup::{
     ending,
     look::{self, BLUE, QUIET, ROOM, TEXT, WIDTH, bold, medium, white},
-    motion, notice,
-    platform::{self, Event, Front, Origin, Picture, Window},
+    motion, notice, paint,
+    platform::{self, Event, Front, Origin, Picture, Place, Window},
 };
 use std::{
     collections::HashMap,
@@ -32,6 +33,7 @@ use zeroize::Zeroize;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
 mod history;
+mod opened;
 mod pages;
 mod parts;
 mod settings;
@@ -56,6 +58,8 @@ pub const FIRST: Vec2 = Vec2::new(WIDTH + 2.0 * ROOM, 454.0);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
     History,
+    /// One copy, all of it.
+    Copy,
     Menu,
     Clear,
     /// What the new version brings.
@@ -116,6 +120,8 @@ pub struct App {
     /// A message from Windows.
     tell: fn(String, String),
     broken: Option<Broken>,
+    /// The copy that's looked at.
+    opened: Option<opened::Opened>,
     /// How high the list is. Decided when the popup opens, so that nothing moves while someone's typing.
     high: f32,
     scroll: f32,
@@ -123,6 +129,8 @@ pub struct App {
     chosen: Option<usize>,
     /// Pictures in view. None if one can't be read.
     textures: HashMap<String, Option<TextureHandle>>,
+    /// A few colours of each of them, for what's seen through the bar.
+    tones: HashMap<String, Vec<Color32>>,
     /// Something went wrong, in words.
     note: Option<String>,
     /// A copy was left alone, and why. Said once, the next time the popup opens.
@@ -161,6 +169,8 @@ pub struct App {
     whence: fn(Window) -> Origin,
     back: fn(Option<Front>),
     paste: fn(Front),
+    /// Opens a link in the browser.
+    browse: fn(&str),
     /// Always the same in tests and pictures.
     clock: fn() -> u64,
     free: i32,
@@ -169,7 +179,7 @@ pub struct App {
     unseen: bool,
     /// Started with Windows, and not opened since.
     waiting: bool,
-    opened: Instant,
+    since: Instant,
     had_focus: bool,
     size: Vec2,
     updates: renew::Updates,
@@ -268,10 +278,12 @@ impl App {
                 platform::notify(Picture { size, dots: drawing::dots(&drawing::sheets(), size, 0.86, 2.0, [0x3F, 0x82, 0xEE]) }, title, text);
             },
             broken: None,
+            opened: None,
             high: 0.0,
             scroll: 0.0,
             chosen: None,
             textures: HashMap::new(),
+            tones: HashMap::new(),
             note: None,
             missed: None,
             pinned_too: false,
@@ -298,12 +310,13 @@ impl App {
             paste: |front| {
                 front.paste();
             },
+            browse: platform::open_page,
             clock: engine::now,
             free: i32::MAX,
             tall: f32::INFINITY,
             unseen: true,
             waiting: false,
-            opened: Instant::now(),
+            since: Instant::now(),
             had_focus: false,
             size: Vec2::ZERO,
         }
@@ -320,6 +333,7 @@ impl App {
         self.icon = |_| None;
         self.back = |_| {};
         self.paste = |_| {};
+        self.browse = |_| {};
     }
 
     /// Something the demo was asked for from outside.
@@ -369,7 +383,7 @@ impl App {
         self.engine.follow(&self.prefs);
         self.clear_after.store(self.prefs.clear_after, Relaxed);
         self.set_keys(self.prefs.keys);
-        platform::open_at_mouse(self.prefs.at_mouse);
+        self.place_keys();
         if !(self.hide)(self.window, self.prefs.hidden) && self.prefs.hidden {
             self.note = Some("Screenshots can show this".into());
         }
@@ -437,6 +451,15 @@ impl App {
             0 => self.pause(false),
             left => platform::wake_in((left * 1000).min(3_600_000) as u32),
         }
+    }
+
+    /// Says where Windows + V opens it.
+    fn place_keys(&self) {
+        platform::open_by_keys_at(match (self.prefs.at_mouse, self.prefs.at_text) {
+            (true, _) => Place::Mouse,
+            (_, true) => Place::Text(caret::find),
+            _ => Place::Icon,
+        });
     }
 
     /// Takes Windows + V, or gives it back.
@@ -529,10 +552,14 @@ impl App {
                     ctx.input_mut(|i| i.pointer = Default::default());
                     ctx.memory_mut(|m| m.stop_text_input());
                     (self.waiting, self.unseen, self.refused) = (false, !again, false);
-                    (self.opened, self.had_focus) = (Instant::now(), false);
+                    (self.since, self.had_focus) = (Instant::now(), false);
                     self.begin(ctx, if menu { Page::Menu } else { Page::History });
                     if menu {
                         self.along = (self.starts)();
+                    }
+                    // As with Windows' own list, Enter pastes the newest one right away and the arrows go on from there.
+                    if keyed && !self.shown.is_empty() {
+                        self.chosen = Some(0);
                     }
                     self.sound(Sound::Open);
                     let here = platform::anchor();
@@ -660,10 +687,14 @@ impl App {
 
     /// Puts one back on the clipboard and gets out of the way. If keys opened this, it then goes straight to where they were pressed.
     fn take(&mut self, id: String) {
-        let front = self.give_back().filter(|_| self.prefs.paste);
-        let paste = self.paste;
+        self.take_and(id, self.prefs.paste);
+    }
+
+    fn take_and(&mut self, id: String, paste: bool) {
+        let front = self.give_back().filter(|_| paste);
+        let press = self.paste;
         self.picked = Some(id.clone());
-        self.engine.ask(Job::Copy(id, front.map(|front| Box::new(move || paste(front)) as engine::Then)));
+        self.engine.ask(Job::Copy(id, front.map(|front| Box::new(move || press(front)) as engine::Then)));
         self.sound(Sound::Pick);
         self.close();
     }
@@ -722,7 +753,9 @@ impl App {
         self.shift = history::Shift::default();
         self.picked = None;
         // Nothing of what was copied has to lie about while it's closed.
+        self.opened = None;
         self.textures.clear();
+        self.tones.clear();
         self.shown.clear();
         self.made = None;
         self.search.zeroize();
@@ -778,7 +811,7 @@ impl App {
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
         // Clicking anywhere else closes it, on the shadow too.
-        let left = !focused && self.had_focus && self.opened.elapsed() > Duration::from_millis(250);
+        let left = !focused && self.had_focus && self.since.elapsed() > Duration::from_millis(250);
         if focused && !self.had_focus {
             self.had_focus = true;
             (self.focus)();
@@ -794,7 +827,7 @@ impl App {
             self.close();
         } else if !focused && self.had_focus && !self.leaving {
             // Lost right after opening. It may come back, but if it doesn't, nothing else would ask again.
-            ctx.request_repaint_after(Duration::from_millis(260).saturating_sub(self.opened.elapsed()));
+            ctx.request_repaint_after(Duration::from_millis(260).saturating_sub(self.since.elapsed()));
         }
         if back {
             self.step_back(&ctx);
@@ -821,6 +854,7 @@ impl App {
                         self.turn_to(&ctx, Page::News);
                     }
                 }
+                Page::Copy => self.draw_opened(ui, sheet),
                 Page::News => {
                     if !notice::page(ui, sheet, &self.updates, NAME, settings::mark) {
                         self.turn_to(&ctx, Page::History);
@@ -876,6 +910,7 @@ impl App {
                 self.give_back();
                 self.close();
             }
+            Page::Copy => self.back_to_list(ctx),
             Page::Clear => self.turn_to(ctx, Page::Menu),
             Page::News => self.turn_to(ctx, Page::History),
         }

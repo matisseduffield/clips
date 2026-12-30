@@ -7,6 +7,8 @@ use zeroize::Zeroizing;
 
 /// More of these than this is left alone.
 pub const MOST_TEXT: usize = 1024 * 1024;
+/// Of what text looks like. With more than that it's kept as plain text.
+pub const MOST_STYLE: usize = 4 * 1024 * 1024;
 pub const MOST_FILES: usize = 1000;
 /// As it lies on the clipboard, four bytes a dot.
 pub const MOST_PICTURE: usize = 200 * 1024 * 1024;
@@ -21,6 +23,8 @@ pub enum Format {
     Png,
     Dib,
     DibV5,
+    /// The same text once more with its bold, colours and links, as a piece of a web page.
+    Html,
     /// "Leave this out of what programs that watch the clipboard do."
     NoMonitor,
     /// The same, from before Windows had a word for it.
@@ -64,6 +68,8 @@ pub trait Board: Send {
 #[derive(Debug, PartialEq)]
 pub enum Raw {
     Text(String),
+    /// With what it looks like, just as it lay on the clipboard.
+    Styled(String, Zeroizing<Vec<u8>>),
     Files(Vec<String>),
     /// A whole PNG file.
     Png(Zeroizing<Vec<u8>>),
@@ -107,6 +113,8 @@ pub struct Rules {
     pub until: Option<u64>,
     /// Text is kept without the spaces and empty lines around it.
     pub trim: bool,
+    /// Text is kept with its bold, colours and links, and pasted with them.
+    pub style: bool,
     /// A saved picture may be this many bytes.
     pub most_picture: usize,
     /// For how many milliseconds copies are left alone after a secret keeper was in front.
@@ -115,7 +123,7 @@ pub struct Rules {
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { ignore: HashSet::new(), text: true, links: true, pictures: true, files: true, paused: false, until: None, trim: false, most_picture: 40 << 20, after: LATELY }
+        Self { ignore: HashSet::new(), text: true, links: true, pictures: true, files: true, paused: false, until: None, trim: false, style: true, most_picture: 40 << 20, after: LATELY }
     }
 }
 
@@ -293,8 +301,21 @@ fn read(held: &mut dyn Held, formats: &[Format], rules: &Rules) -> Result<Raw, S
         }
         if !text.trim().is_empty() {
             let wanted = if crate::clip::is_link(&text) { rules.links } else { rules.text };
-            let text = if rules.trim { text.trim().to_owned() } else { std::mem::take(&mut *text) };
-            return if wanted { Ok(Raw::Text(text)) } else { Err(Skip::Nothing) };
+            if !wanted {
+                return Err(Skip::Nothing);
+            }
+            // What it looks like still has the spaces that are to go.
+            let whole = !rules.trim || text.trim().len() == text.len();
+            let text = if whole { std::mem::take(&mut *text) } else { text.trim().to_owned() };
+            if rules.style
+                && whole
+                && formats.contains(&Format::Html)
+                && let Read::Bytes(style) = held.read(Format::Html, MOST_STYLE)
+                && let Some(style) = crate::shapes::style(&style)
+            {
+                return Ok(Raw::Styled(text, style));
+            }
+            return Ok(Raw::Text(text));
         }
     }
     if rules.pictures {

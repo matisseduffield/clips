@@ -8,8 +8,8 @@ A searchable history of what's been copied, in a popup above the taskbar. Works 
 - `src/board.rs`: what may be taken. It's decided before any content is read, and whatever can't be checked is skipped.
 - `src/clip.rs`, `src/shapes.rs`: text, links, colours, images and files, and turning clipboard formats into them and back.
 - `src/vault.rs`: the locked files. `src/keeper.rs`: the history and its limits. `src/engine.rs`: the thread that ties them together.
-- `src/keys.rs`: Windows + V, and nothing else. `src/prefs.rs`: what's chosen in the settings.
-- `src/app.rs`, `src/app/`: the popup, and the settings' window in `settings.rs`. `demo.rs` has the made-up copies.
+- `src/keys.rs`: Windows + V, and nothing else. `src/caret.rs`: where someone is typing. `src/prefs.rs`: what's chosen in the settings.
+- `src/app.rs`, `src/app/`: the popup, and the settings' window in `settings.rs`. `history.rs` is the list with its search bar at the bottom: the bar is glass, a blurred copy of the rows behind it (`Blur` and `glass` in `parts.rs`, the same as in Stash). `opened.rs` is one copy on its own page, with a right-click or the right arrow key: Paste if Clips was opened with Windows + V, Copy, pin, bin, and Open for a link, which goes to the browser. Enter, Delete, the left arrow and Escape work there. Pictures are read whole on another thread, and of a text at most 20,000 letters are shown. `demo.rs` has the made-up copies.
 - `popup/`: the shared parts, copied from Swap. Only the colours and corners in `look.rs` are different.
 
 ## What's never kept
@@ -32,15 +32,19 @@ At the end, also when the PC is shut down, whatever was copied just now is still
 
 If a copy can't be kept, or a pick doesn't reach the clipboard, one message from Windows says so at once (`aloud` in `src/engine.rs`).
 
+Text keeps its bold, colours and links: what programs put on the clipboard as "HTML Format" is kept beside the words, up to 4 MB each and 64 MB in all, and goes back with them, so a program that only wants plain words gets those. It's only read once a copy may be kept, never sooner than the words. It's a file in `pictures`, locked the same way, and goes with its copy. A file there never changes, which Kit's backup counts on: the same words with another look get a new one. If it's damaged, or over the 64 MB, the words are pasted plain. It isn't shown in Clips itself. "Keep bold, colours and links" under History, Advanced options, switches it off, also for what was kept before.
+
 Files are in `%APPDATA%\Clips`: `clips.dat`, `clips latest.dat` (the save before), `pictures`, `set aside`, and `settings.json`.
 
 ## Windows + V
 
-Clips first asks for the keys the ordinary way. Windows has them already, so it then sees keys before others do, for as long as the switch is on. Only V is looked at, and whether the Windows key is held. No Windows setting is changed. It can't work while a program that runs as administrator is in front: Windows' own list opens then. Windows + V with Ctrl, Alt or Shift is passed on. Windows stops asking a listener that was ever too slow, without a word, so it's put in afresh when the PC is unlocked or wakes up.
+Clips first asks for the keys the ordinary way. Windows has them already, so it then sees keys before others do, for as long as the switch is on. Only V is looked at, and whether the Windows key is held. No Windows setting is changed. It can't work while a program that runs as administrator is in front: Windows' own list opens then. Windows + V with Ctrl, Alt or Shift is passed on. Windows stops asking a listener that was ever too slow, without a word, so it's put in afresh when the PC is unlocked or wakes up. And again 5, 15, 45 and 120 seconds after the start and when a bar comes, as whoever asked last gets the keys first, and Smooth has a list of its own on the same ones.
+
+Once V has been kept, Clips presses 0xE8 itself, a key that nobody has: then the Start menu stays shut, and Windows says that Clips' keys were pressed, which lets it come to the front. Others press that same key for the first reason, Smooth each time it opens its Start and AutoHotkey too. Up to 0.4.0 Clips always listened for it along with the Windows key, so it opened on the Windows key alone. Now it only listens while it's about to press it itself, and counts (`Expected` in `src/keys.rs`).
 
 A pick is pasted by pressing Ctrl + V in the window that was in front, if it's in front again. Otherwise it's only copied.
 
-`cargo test --offline --test keys -- --ignored` takes the keys for a moment and gives them back, without pressing anything.
+`cargo test --offline --test keys -- --ignored --test-threads=1` takes the keys and really presses them, beside another listener that does as Smooth does. For Wine or a spare PC. With `windows_lets` at the end it only takes them for a moment and gives them back, without pressing anything.
 
 ## The icon
 
@@ -50,7 +54,11 @@ A taskbar that replaces Windows' own, such as Smooth, may start after Clips. The
 
 ## Where it opens, and when it goes
 
-It stands on the bar, over where its icon was clicked. The screen says where its bar is, not the click: a taskbar such as Smooth can show icons in a window of its own, anywhere on the screen, and up to 0.2.3 the popup then opened there, and again every time after that. With no icon known it opens above the end of the bar. If "Open at" says Mouse, Windows + V opens it at the mouse.
+It stands on the bar, over where its icon was clicked. The screen says where its bar is, not the click: a taskbar such as Smooth can show icons in a window of its own, anywhere on the screen, and up to 0.2.3 the popup then opened there, and again every time after that. With no icon known it opens above the end of the bar.
+
+Windows + V opens it where someone is typing: 8 px over the line, its words starting right at the text cursor, or under the line if there's too little room over it and more below (`at_line` in `popup/src/platform.rs`). If nobody is typing, or the program won't say where, it's over the icon as with a click. "Open at" in the settings can also say Taskbar or Mouse. The newest copy is chosen already, so Enter pastes it, as in Windows' own list.
+
+`src/caret.rs` asks for the place, never for what's written there, and only when the keys are pressed. First the question that magnifiers ask, which Windows answers for ordinary programs and browsers for themselves, then Windows' own knowledge of the cursor it draws, then the question that screen readers ask, for Windows' newer apps and the terminal. Browsers and apps made of one never get that last one: it makes them keep a second copy of every page from then on. Nobody is waited for longer than 0.2 s. `cargo run --example caret -- 30` says for 30 seconds what the program in front answers.
 
 With the focus it goes when that's lost. Windows doesn't always give it the focus, and until it does, it's looked at 33 times a second whether someone clicks beside it or another program comes to the front (`Watch` in `popup/src/platform.rs`). That stops as soon as it has the focus or is closed, so nothing runs while it's closed.
 

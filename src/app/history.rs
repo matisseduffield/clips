@@ -1,11 +1,19 @@
-//! The history: a box to search in, a bar of words to choose a kind with, and everything that was copied.
+//! The history: its kinds as the title, everything that was copied, and a bar of glass to search with, which the list goes on under.
 
-use super::{parts::*, *};
+use super::{parts::*, settings::Section, *};
 use clips::clip::ago;
-use popup::look::{AMBER, GREEN};
+use popup::look::{AMBER, GREEN, PANEL};
 
+/// How many colours are kept of a picture, across and down, for what's seen of it through the bar.
+const TONES: (usize, usize) = (9, 4);
+
+/// The title, down to where the list starts.
+const TITLE: f32 = 48.0;
+/// The bar to search with, and how far it is from the popup's edges.
 const SEARCH: f32 = 36.0;
-const BAR: f32 = 34.0;
+const EDGE: f32 = 10.0;
+/// Everything but the list.
+const AROUND: f32 = TITLE + MARGIN + SEARCH + EDGE;
 /// Pictures, in the list and in the grid.
 const PICTURE: f32 = 96.0;
 /// The list is never lower than what its empty page needs.
@@ -147,9 +155,11 @@ impl App {
 
     /// The list is as high as the whole history needs, and stays so while it's searched.
     pub(super) fn settle_height(&mut self) {
-        let rest = 5.0 * MARGIN + SEARCH + BAR + NOTE;
+        let rest = AROUND + MARGIN + NOTE;
         let (places, all) = places(&self.shown, false);
-        self.high = all.clamp(LEAST, self.prefs.height.rows() * OPTION).min((self.tall - rest).max(2.0 * OPTION));
+        let wish = all.clamp(LEAST, self.prefs.height.rows() * OPTION);
+        platform::wish(AROUND + wish);
+        self.high = wish.min((self.tall - rest).max(2.0 * OPTION));
         // A sliver of the next row says nothing and looks like a gap, so it ends with the last whole one. Half a picture is fine.
         if let Some(whole) = places.iter().map(Rect::bottom).filter(|end| *end <= self.high).last()
             && all > self.high
@@ -168,7 +178,7 @@ impl App {
         if self.broken.is_some() {
             return BROKEN;
         }
-        4.0 * MARGIN + SEARCH + BAR + self.high + if self.noted() { MARGIN + NOTE } else { 0.0 }
+        AROUND + self.high + if self.noted() { MARGIN + NOTE } else { 0.0 }
     }
 
     pub(super) fn draw_history(&mut self, ui: &mut egui::Ui, sheet: Rect) {
@@ -176,21 +186,18 @@ impl App {
             return self.draw_broken(ui, sheet, &why);
         }
         let enter = self.keys(ui.ctx());
-        let inside = sheet.shrink(MARGIN);
-        let row = |top: f32, high: f32| Rect::from_min_size(inside.min + vec2(0.0, top), vec2(INSIDE, high));
-        self.search_field(ui, row(0.0, SEARCH));
         let on = Filter::ALL.iter().position(|filter| *filter == self.filter).unwrap_or(0);
-        if let Some(at) = segments(ui, row(SEARCH + MARGIN, BAR), "kinds", &Filter::ALL.map(Filter::name), on) {
+        // The words start where those of the copies do, and the gear ends where their times do.
+        let title = Rect::from_min_size(sheet.min + vec2(MARGIN + 10.0, 0.0), vec2(INSIDE - 20.0, TITLE));
+        if let Some(at) = titles(ui, title, &Filter::ALL.map(Filter::name), on) {
             self.sort_by(ui.ctx(), Filter::ALL[at]);
         }
-        let list = row(SEARCH + BAR + 2.0 * MARGIN, self.high);
-        self.refresh();
-        if enter {
-            self.enter();
-            if self.closed {
-                return;
-            }
+        if gear(ui, title.right_center() - vec2(8.0, 0.0)) {
+            return self.open_settings(ui.ctx(), Section::General);
         }
+        let list = Rect::from_min_size(sheet.min + vec2(MARGIN, TITLE), vec2(INSIDE, self.high));
+        let bar = bar(sheet);
+        self.refresh();
         if std::mem::take(&mut self.shift.fresh) {
             motion::begin(ui.ctx(), shifted());
         }
@@ -199,7 +206,9 @@ impl App {
             Some(gone) => self.shift.at = gone / long,
             None => self.shift = Shift::default(),
         }
-        self.leftovers(ui, list);
+        // Between the list and the bar the next row is on its way under it.
+        let view = if self.noted() { list } else { list.with_max_y(bar.top()) };
+        self.leftovers(ui, view, list);
         if self.shown.is_empty() {
             let there = if self.shift.gone.is_empty() { 1.0 } else { motion::glide(self.shift.at) };
             ui.scope(|ui| {
@@ -207,7 +216,22 @@ impl App {
                 self.nothing(ui, list);
             });
         } else {
-            self.list(ui, sheet, list);
+            self.list(ui, sheet, view, list);
+        }
+        if !self.noted() {
+            let end = Rect::from_min_max(pos2(sheet.left() + 1.0, list.bottom() - 6.0), pos2(sheet.right() - 7.0, bar.top()));
+            fade(ui.painter(), end, PANEL.gamma_multiply(0.0), PANEL);
+        }
+        if self.scroll > 0.0 {
+            // Under the title it goes softly as well.
+            fade(ui.painter(), Rect::from_min_size(list.min - vec2(0.0, 1.0), vec2(INSIDE, 16.0)), PANEL, PANEL.gamma_multiply(0.0));
+        }
+        let blurs = self.behind_glass(ui.ctx(), ui.painter(), bar, list);
+        self.search_field(ui, bar, &blurs);
+        // What was typed in the same moment has only got to the box now.
+        if enter {
+            self.refresh();
+            return self.enter();
         }
         if self.noted() {
             self.draw_note(ui, Rect::from_min_size(list.left_bottom() + vec2(0.0, MARGIN), vec2(INSIDE, NOTE)));
@@ -224,9 +248,10 @@ impl App {
         self.to_top(ctx);
     }
 
-    /// With something typed, Enter takes the first that was found.
+    /// With something typed, Enter takes the first that was found. Opened by keys it takes the first in any case, also once the mouse
+    /// has moved.
     fn enter(&mut self) {
-        let first = (!self.search.is_empty()).then_some(0);
+        let first = (!self.search.is_empty() || self.front.is_some()).then_some(0);
         if let Some(id) = self.chosen.or(first).and_then(|at| self.shown.get(at)).map(|shown| shown.id.clone()) {
             self.take(id);
         }
@@ -248,6 +273,8 @@ impl App {
         let (right, left) = if grid && self.chosen.is_some() { (key(Key::ArrowRight), key(Key::ArrowLeft)) } else { (false, false) };
         let typing = ctx.memory(|m| m.focused()).is_none_or(|on| on == search_box());
         let enter = typing && key(Key::Enter);
+        // The other way they'd be for the letters.
+        let open = typing && !grid && self.chosen.is_some() && key(Key::ArrowRight);
         let delete = typing && self.chosen.is_some() && key(Key::Delete);
         if self.shown.is_empty() {
             return enter;
@@ -270,6 +297,10 @@ impl App {
                 }
             });
         }
+        if open && let Some(at) = self.chosen {
+            self.look_at(ctx, at);
+            return false;
+        }
         if delete && let Some(at) = self.chosen {
             let (id, now) = (self.shown[at].id.clone(), (self.clock)());
             self.attempt(|keeper| keeper.delete(&id, now));
@@ -284,16 +315,58 @@ impl App {
         enter
     }
 
-    fn search_field(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        ui.painter().rect_filled(rect, CornerRadius::same(10), CARD);
+    /// What the list has under the bar, without its edges.
+    fn behind_glass(&self, ctx: &egui::Context, painter: &egui::Painter, bar: Rect, list: Rect) -> Vec<Blur> {
+        const ROWS: usize = TONES.1;
+        let mut all = Vec::new();
+        if self.noted() || self.shown.is_empty() {
+            return all;
+        }
+        let (places, high) = places(&self.shown, self.filter == Filter::Images);
+        let scroll = motion::follow(ctx, scrolled(), self.scroll, motion::QUICK).min((high - list.height()).max(0.0));
+        for (shown, place) in self.shown.iter().zip(places) {
+            let (place, there) = self.shift.place(&shown.id, place);
+            let rect = place.translate(list.min.to_vec2() - vec2(0.0, scroll));
+            if !rect.expand(20.0).intersects(bar) {
+                continue;
+            }
+            let mut add = |rect, soft, colour, strength: f32| all.push(Blur { rect, soft, colour, strength: strength * there });
+            match &shown.face {
+                Face::Line(first, then) => {
+                    let wide = cut_two(painter, (first, then), 13.0, INSIDE - 60.0).size().x;
+                    let line = |left: f32, wide: f32| Rect::from_min_size(pos2(left, rect.center().y - 4.0), vec2(wide, 8.0));
+                    add(line(rect.left() + 10.0, wide), Vec2::splat(18.0), Color32::WHITE, 0.24);
+                    add(line(rect.right() - 32.0, 22.0), Vec2::splat(18.0), Color32::WHITE, 0.14);
+                }
+                Face::Picture { .. } => {
+                    add(rect, Vec2::splat(18.0), CARD, 1.0);
+                    let Some(tones) = self.tones.get(&shown.id) else { continue };
+                    let cell = rect.size() / vec2(TONES.0 as f32, ROWS as f32);
+                    for (at, tone) in tones.iter().enumerate() {
+                        let corner = rect.min + cell * vec2((at % TONES.0) as f32, (at / TONES.0) as f32);
+                        add(Rect::from_min_size(corner, cell), cell, *tone, 1.0);
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    fn search_field(&mut self, ui: &mut egui::Ui, rect: Rect, blurs: &[Blur]) {
+        glass(ui.painter(), rect, blurs);
+        // Nothing under it gets what's meant for it.
+        ui.interact(rect, Id::unique("bar"), egui::Sense::click());
+        glyph(ui.painter(), pos2(rect.left() + 21.0, rect.center().y), Glyph::Search, 16.0, 2.0, QUIET.lerp_to_gamma(TEXT, 0.3));
         let typed = !self.search.is_empty();
-        let room = Rect::from_min_max(rect.min + vec2(12.0, 0.0), rect.max - vec2(if typed { 34.0 } else { 12.0 }, 0.0));
+        let room = Rect::from_min_max(rect.min + vec2(36.0, 0.0), rect.max - vec2(if typed { 34.0 } else { 14.0 }, 0.0));
         // The text cursor stands at the first part of the hint, and is as high as that. So with an empty one in front it keeps off the word.
-        let hint = (egui::Atom::custom(egui::IdSalt::new("cursor"), vec2(0.0, 18.0)), egui::RichText::new("Search").font(medium(13.0)).color(QUIET));
-        let edit = egui::TextEdit::singleline(&mut self.search).id(search_box()).frame(egui::Frame::NONE).font(medium(13.0)).hint_text(hint).align(egui::Align2::LEFT_CENTER).char_limit(200);
+        let hint = (egui::Atom::custom(egui::IdSalt::new("cursor"), vec2(0.0, 18.0)), egui::RichText::new("Search").font(medium(13.5)).color(QUIET));
+        let edit = egui::TextEdit::singleline(&mut self.search).id(search_box()).frame(egui::Frame::NONE).font(medium(13.5)).hint_text(hint).align(egui::Align2::LEFT_CENTER).char_limit(200);
         let answer = ui.put(room, edit);
         if answer.changed() {
             self.to_top(ui.ctx());
+            // The list was drawn before this.
+            ui.ctx().request_repaint();
         }
         if typed && cross(ui, pos2(rect.right() - 18.0, rect.center().y), "Clear search") {
             self.search.zeroize();
@@ -306,7 +379,7 @@ impl App {
     }
 
     /// What isn't in the list any more, on its way out.
-    fn leftovers(&mut self, ui: &mut egui::Ui, list: Rect) {
+    fn leftovers(&mut self, ui: &mut egui::Ui, view: Rect, list: Rect) {
         if self.shift.gone.is_empty() {
             return;
         }
@@ -314,7 +387,7 @@ impl App {
         let gone: Vec<(Shown, Rect, f32)> = self.shift.gone.iter().map(|(shown, from)| (shown.clone(), from.place, self.shift.left(*from))).collect();
         let shift = list.min.to_vec2() - vec2(0.0, motion::near(ui.ctx(), self.scroll));
         ui.scope(|ui| {
-            ui.set_clip_rect(list.intersect(ui.clip_rect()));
+            ui.set_clip_rect(view.intersect(ui.clip_rect()));
             for (shown, place, there) in gone.iter().filter(|(.., there)| *there > 0.0) {
                 ui.scope(|ui| {
                     ui.multiply_opacity(*there);
@@ -324,19 +397,20 @@ impl App {
         });
     }
 
-    fn list(&mut self, ui: &mut egui::Ui, sheet: Rect, list: Rect) {
+    /// `list` is what's clear of the bar, and `view` ends at it.
+    fn list(&mut self, ui: &mut egui::Ui, sheet: Rect, view: Rect, list: Rect) {
         let grid = self.filter == Filter::Images;
         let (places, all) = places(&self.shown, grid);
         let scroll = self.roll(ui, sheet, list, all);
         let now = (self.clock)();
-        let (mut taken, mut pinned) = (None, None);
+        let (mut taken, mut pinned, mut opened) = (None, None, None);
         ui.scope(|ui| {
-            ui.set_clip_rect(list.intersect(ui.clip_rect()));
+            ui.set_clip_rect(view.intersect(ui.clip_rect()));
             let shift = list.min.to_vec2() - vec2(0.0, motion::near(ui.ctx(), scroll));
             for (at, place) in places.iter().enumerate() {
                 let (place, there) = self.shift.place(&self.shown[at].id, *place);
                 let rect = place.translate(shift);
-                if !rect.shrink(0.5).intersects(list) {
+                if !rect.shrink(0.5).intersects(view) {
                     continue;
                 }
                 let shown = self.shown[at].clone();
@@ -347,12 +421,15 @@ impl App {
                 match pressed.inner {
                     Some(Press::Take) => taken = Some(at),
                     Some(Press::Pin) => pinned = Some(at),
+                    Some(Press::Open) => opened = Some(at),
                     None => {}
                 }
             }
         });
         if let Some(at) = taken {
             self.take(self.shown[at].id.clone());
+        } else if let Some(at) = opened {
+            self.look_at(ui.ctx(), at);
         } else if let Some(at) = pinned {
             let (id, on) = (self.shown[at].id.clone(), !self.shown[at].pinned);
             self.attempt(|keeper| keeper.pin(&id, on, now));
@@ -393,6 +470,8 @@ impl App {
             Some(Press::Pin)
         } else if answer.clicked() {
             Some(Press::Take)
+        } else if answer.secondary_clicked() || button.secondary_clicked() {
+            Some(Press::Open)
         } else {
             None
         }
@@ -451,12 +530,18 @@ impl App {
     }
 
     /// Read when it first comes into view.
-    fn texture(&mut self, ctx: &egui::Context, id: &str) -> Option<TextureHandle> {
+    pub(super) fn texture(&mut self, ctx: &egui::Context, id: &str) -> Option<TextureHandle> {
         if let Some(there) = self.textures.get(id) {
             return there.clone();
         }
         let small = self.keep(|keeper| keeper.picture(id, true)).flatten().and_then(|png| shapes::picture(&png));
         let made = small.map(|small| {
+            let (wide, high) = small.dimensions();
+            // The strip of it that's in the list.
+            let seen = (wide * PICTURE as u32 / INSIDE as u32).clamp(1, high.max(1));
+            let strip = image::imageops::crop_imm(&small, 0, (high - seen.min(high)) / 2, wide, seen.min(high)).to_image();
+            let tones = image::imageops::thumbnail(&strip, TONES.0 as u32, TONES.1 as u32);
+            self.tones.insert(id.to_owned(), tones.pixels().map(|dot| Color32::from_rgba_unmultiplied(dot[0], dot[1], dot[2], dot[3])).collect());
             let dots = egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw());
             ctx.load_texture(id, dots, egui::TextureOptions::LINEAR)
         });
@@ -551,6 +636,13 @@ fn pin_spot(rect: Rect, picture: bool) -> Rect {
 enum Press {
     Take,
     Pin,
+    /// To see all of it.
+    Open,
+}
+
+/// Where the bar to search with is.
+pub(super) fn bar(sheet: Rect) -> Rect {
+    Rect::from_min_max(pos2(sheet.left() + EDGE, sheet.bottom() - EDGE - SEARCH), sheet.max - Vec2::splat(EDGE))
 }
 
 /// A drawing, a few words and buttons, all in the middle. Gives back which was pressed.

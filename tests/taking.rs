@@ -399,3 +399,31 @@ fn a_pause_is_over_when_its_time_has_come() {
     assert!(Rules { paused: true, ..Default::default() }.at(u64::MAX).paused);
     assert!(!Rules { until: Some(100), ..Default::default() }.at(1).paused);
 }
+
+#[test]
+fn text_keeps_what_it_looks_like() {
+    let (words, look) = (text("Größe"), common::bold("Größe"));
+    let took = |all: &[(Format, &[u8])], rules: Rules| take(&mut board(all, notes()), &rules, &[notes()], ME).unwrap().raw;
+    let both = [(Format::Html, &look[..]), (Format::Text, &words[..])];
+    assert_eq!(took(&both, Rules::default()), Raw::Styled("Größe".into(), look.clone().into()));
+    // Some leave the nought out, and some put more behind it.
+    for other in [look[..look.len() - 1].to_vec(), [&look[..], b"\0more"].concat()] {
+        assert_eq!(took(&[(Format::Text, &words), (Format::Html, &other)], Rules::default()), Raw::Styled("Größe".into(), look.clone().into()));
+    }
+    // Not wanted, no such thing, far too much, or for text that's cut.
+    assert_eq!(took(&both, Rules { style: false, ..Default::default() }), Raw::Text("Größe".into()));
+    let huge = [&look[..look.len() - 1], &vec![b' '; clips::board::MOST_STYLE]].concat();
+    for bad in [&b""[..], b"\0", b"<b>Hello</b>", b"Version:0.9\r\n", &huge] {
+        assert_eq!(took(&[(Format::Text, &words), (Format::Html, bad)], Rules::default()), Raw::Text("Größe".into()));
+    }
+    let wide = text(" Größe\n");
+    let rules = || Rules { trim: true, ..Default::default() };
+    assert_eq!(took(&[(Format::Text, &wide), (Format::Html, &look)], rules()), Raw::Text("Größe".into()));
+    assert!(matches!(took(&both, rules()), Raw::Styled(..)));
+    // It's looked at no sooner than the text itself.
+    for who in ["Stash", "Swap"] {
+        left_alone(&both, Who::App(app(who)), &[notes()], Skip::Ignored);
+        left_alone(&both, notes(), &[Who::App(app(who)), notes()], Skip::Near(who));
+    }
+    left_alone(&[both[0], both[1], (Format::NoMonitor, &[0])], notes(), &[notes()], Skip::Private);
+}

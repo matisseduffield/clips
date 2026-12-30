@@ -1035,6 +1035,9 @@ fn settings_of_0_2_0_carry_over_and_the_new_ones_start_quiet() {
     let mut now: serde_json::Value = serde_json::from_slice(&fs::read(folder.0.join("settings.json")).unwrap()).unwrap();
     assert!(now.as_object_mut().unwrap().remove("clear_restart") == Some(false.into()));
     assert!(now.as_object_mut().unwrap().remove("volume").is_some() && now.as_object_mut().unwrap().remove("sound_new").is_some());
+    assert!(now.as_object_mut().unwrap().remove("style") == Some(true.into()));
+    // Whoever chose the mouse keeps it.
+    assert!(now.as_object_mut().unwrap().remove("at_text") == Some(true.into()) && prefs.at_mouse);
     assert_eq!(now, serde_json::from_str::<serde_json::Value>(old).unwrap());
     fs::write(folder.0.join("settings.json"), old.replace("\"sounds\":true", "\"sounds\":true,\"volume\":250")).unwrap();
     assert_eq!(Prefs::load(&folder.0).volume, 60);
@@ -1138,4 +1141,93 @@ fn copies_that_cannot_be_kept_are_told_of_once() {
     done(&woken);
     assert!(engine.aloud.lock().unwrap().is_none());
     let_it();
+}
+
+fn styled(words: &str, look: &str) -> New {
+    New::Styled(words.into(), common::bold(look).into())
+}
+
+fn files_of(folder: &Folder) -> usize {
+    fs::read_dir(vault::pictures(&folder.0)).map_or(0, |all| all.count())
+}
+
+#[test]
+fn what_text_looks_like_is_kept_locked_and_goes_with_it() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let id = keeper.add(styled("harbour", "harbour"), app("Notes"), T).unwrap();
+    keeper.pin(&id, true, T).unwrap();
+    assert_eq!((files_of(&folder), keeper.sums().0), (1, [1, 0, 0, 0]));
+    drop(keeper);
+    let mut keeper = open(&folder);
+    assert_eq!(**keeper.style(&id).as_ref().unwrap(), common::bold("harbour"));
+    for path in folder.files() {
+        let bytes = fs::read(&path).unwrap_or_default();
+        assert!(!bytes.windows(7).any(|there| there == b"harbour" || there == b"3f82ee\""), "{path:?}");
+    }
+    // The same again changes nothing. With another look it's a file of another name, as one that's there never changes.
+    assert_eq!(keeper.add(styled("harbour", "harbour"), app("Notes"), T + 1).unwrap(), id);
+    let next = keeper.add(styled("harbour", "Harbour"), app("Notes"), T + 2).unwrap();
+    assert!(next != id && keeper.clips().len() == 1 && keeper.clips()[0].pinned);
+    assert_eq!((files_of(&folder), &**keeper.style(&next).as_ref().unwrap()), (1, &common::bold("Harbour")));
+    // Copied as plain text it's plain.
+    assert_eq!(keeper.add(text("harbour"), app("Notes"), T + 3).unwrap(), next);
+    assert!(keeper.style(&next).is_none() && files_of(&folder) == 0 && keeper.clips().len() == 1);
+    let again = keeper.add(styled("harbour", "harbour"), app("Notes"), T + 4).unwrap();
+    assert_eq!(files_of(&folder), 1);
+    // Damaged or gone it's still the words.
+    fs::write(vault::pictures(&folder.0).join(format!("{again}.dat")), b"nonsense").unwrap();
+    assert!(keeper.style(&again).is_none() && lines(&keeper) == ["harbour"]);
+    keeper.delete(&again, T + 5).unwrap();
+    assert_eq!(files_of(&folder), 0);
+    keeper.add(styled("a", "a"), app("Notes"), T + 6).unwrap();
+    keeper.add(styled("b", "b"), app("Notes"), T + 7).unwrap();
+    keeper.clear(false, T + 8).unwrap();
+    assert_eq!((files_of(&folder), keeper.clips().len()), (0, 0));
+}
+
+#[test]
+fn too_many_looks_cost_no_words() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    let big = |at: usize| New::Styled(format!("number {at}"), [&b"Version:0.9 StartFragment: EndFragment:"[..], &vec![b'x'; 4_000_000], &[0]].concat().into());
+    let first = keeper.add(big(0), app("Notes"), T).unwrap();
+    keeper.pin(&first, true, T).unwrap();
+    for at in 1..20 {
+        keeper.add(big(at), app("Notes"), T + at as u64).unwrap();
+    }
+    assert_eq!(keeper.clips().len(), 20);
+    let with: Vec<bool> = keeper.clips().iter().map(|clip| keeper.style(&clip.id).is_some()).collect();
+    assert_eq!(with, (0..20).map(|at| at < 15 || at == 19).collect::<Vec<_>>());
+    assert_eq!(files_of(&folder), 16);
+}
+
+#[test]
+fn it_is_put_back_as_it_looked() {
+    let (folder, board) = (Folder::new(), Memory::default());
+    let (engine, woken) = engine(&folder, &board);
+    engine.ask(Job::New(Taken { raw: Raw::Styled("Grüße".into(), common::bold("Grüße").into()), source: app("Notes") }));
+    done(&woken);
+    let id = with(&engine, |keeper| keeper.clips()[0].id.clone());
+    let there = || board.0.lock().unwrap().all.clone();
+    engine.ask(Job::Copy(id.clone(), None));
+    done(&woken);
+    assert_eq!(there(), [(Format::Ours, vec![1]), (Format::Text, shapes::text_bytes("Grüße").to_vec()), (Format::Html, common::bold("Grüße"))]);
+    // Switched off, also what was kept before is pasted plain.
+    engine.rules.lock().unwrap().style = false;
+    engine.ask(Job::Copy(id, None));
+    done(&woken);
+    assert_eq!(there().len(), 2);
+}
+
+/// Written by 0.4.0, and read by it: the new number is only there if it says something.
+#[test]
+fn a_list_without_looks_is_as_it_was() {
+    let folder = Folder::new();
+    let mut keeper = open(&folder);
+    keeper.add(text("one"), app("Notes"), T).unwrap();
+    let mut clip = serde_json::to_value(&keeper.clips()[0]).unwrap();
+    assert_eq!(clip.as_object().unwrap().len(), 6);
+    clip["later"] = 5.into();
+    assert_eq!(serde_json::from_value::<clips::clip::Clip>(clip).unwrap(), keeper.clips()[0]);
 }

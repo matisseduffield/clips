@@ -30,6 +30,20 @@ pub fn text_bytes(text: &str) -> Zeroizing<Vec<u8>> {
     out
 }
 
+/// What text looks like: a few lines that say where things are in it, and then the piece of a web page. It's kept as it is, up to the
+/// nought at the end and with one there. None if it's something else.
+pub fn style(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let long = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    let has = |word: &[u8]| bytes[..long].windows(word.len()).take(1000).any(|there| there == word);
+    if !bytes.starts_with(b"Version:") || !has(b"StartFragment:") || !has(b"EndFragment:") {
+        return None;
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(long + 1));
+    out.extend_from_slice(&bytes[..long]);
+    out.push(0);
+    Some(out)
+}
+
 /// What File Explorer copies: twenty bytes that say where the paths start and how they're written, and then the paths with a nought
 /// after each.
 pub fn files(bytes: &[u8]) -> Vec<String> {

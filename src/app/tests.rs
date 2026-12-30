@@ -202,6 +202,25 @@ impl Screen {
         }
     }
 
+    /// The other mouse button.
+    pub fn other_click(&mut self, at: Pos2) {
+        for pressed in [true, false] {
+            self.frame(vec![E::PointerMoved(at), E::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() }]);
+        }
+    }
+
+    /// Waits for the sharp picture on a copy's own page.
+    pub fn sharp(&mut self) {
+        for _ in 0..500 {
+            self.wait(0.1);
+            if self.app.has_sharp() {
+                return self.wait(0.3);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("no picture");
+    }
+
     /// The middle of these words.
     pub fn at(&self, words: &str) -> Pos2 {
         self.texts.iter().find(|(text, _)| text.starts_with(words)).unwrap_or_else(|| panic!("no {words:?} in {:?}", self.words())).1.center()
@@ -265,16 +284,17 @@ const FIRST_LINE: &str = "Let’s meet at the old lighthouse";
 
 /// The middle of a row of text from the top, this far from the left.
 fn row(at: usize, x: f32) -> Pos2 {
-    pos2(ROOM + x, ROOM + 94.0 + OPTION * (at as f32 + 0.5))
+    pos2(ROOM + x, ROOM + 48.0 + OPTION * (at as f32 + 0.5))
 }
 
 #[test]
 fn it_looks_as_it_was_drawn_up() {
     let s = Screen::full(1.0);
-    assert_eq!(s.words()[..6], ["Search", "All", "Text", "Links", "Images", "Files"]);
-    assert_eq!(s.size() - Vec2::splat(2.0 * ROOM), vec2(304.0, 8.0 + 36.0 + 8.0 + 34.0 + 8.0 + (5.0 * 38.0 + 96.0 + 2.0 * 4.0) + 8.0), "it ends with a whole row");
+    assert_eq!(s.words()[..5], ["All", "Text", "Links", "Images", "Files"]);
+    assert_eq!(s.words().last(), Some(&"Search"));
+    assert_eq!(s.size() - Vec2::splat(2.0 * ROOM), vec2(304.0, 48.0 + (5.0 * 38.0 + 96.0 + 2.0 * 4.0) + 8.0 + 36.0 + 10.0), "it ends with a whole row");
     // The newest first, with how long ago at the end. No program is named anywhere.
-    assert_eq!(s.words()[6..10], [FIRST_LINE.to_owned() + " at 10", "now".into(), "example.com/tickets/spring-concert".into(), "1m".into()]);
+    assert_eq!(s.words()[5..9], [FIRST_LINE.to_owned() + " at 10", "now".into(), "example.com/tickets/spring-concert".into(), "1m".into()]);
     for name in ["Browser", "Mail", "Notes", "Editor"] {
         assert!(!s.has(name), "{name}");
     }
@@ -299,7 +319,7 @@ fn a_click_puts_it_back_and_closes() {
 fn a_picture_can_be_put_back_too() {
     let mut s = Screen::full(1.0);
     s.press("Images");
-    s.click(pos2(ROOM + 70.0, ROOM + 94.0 + 40.0));
+    s.click(pos2(ROOM + 70.0, ROOM + 48.0 + 40.0));
     assert_eq!(s.put(), "");
     let formats: Vec<Format> = s.board.0.lock().unwrap().all.iter().map(|(format, _)| *format).collect();
     assert_eq!(formats, [Format::Ours, Format::DibV5, Format::Png]);
@@ -309,12 +329,12 @@ fn a_picture_can_be_put_back_too() {
 fn the_bar_of_words_shows_one_kind() {
     let mut s = Screen::full(1.0);
     s.press("Links");
-    let lines: Vec<&str> = s.words()[6..].iter().step_by(2).copied().collect();
+    let lines: Vec<&str> = s.words()[5..s.words().len() - 1].iter().step_by(2).copied().collect();
     assert_eq!(lines, ["example.com/tickets/spring-concert", "maps.example.com/eastbridge/old-lighthouse", "birchandbloom.example/recipes/lemon-tart?serves=6"]);
     s.press("Text");
     assert!(s.has("#3F82EE") && s.has("rgb(139") && !s.has("example.com"));
     s.press("Files");
-    assert_eq!(s.words()[6..], ["Harbour.jpg  and 2 more", "5h", "Invoice 0042.pdf", "4d"]);
+    assert_eq!(s.words()[5..], ["Harbour.jpg  and 2 more", "5h", "Invoice 0042.pdf", "4d", "Search"]);
     s.press("Images");
     assert_eq!(s.app.shown.len(), 4);
     // Two beside each other, with as much between them as under them.
@@ -656,6 +676,11 @@ fn advanced_options_are_behind_one_switch() {
     assert_eq!(s.app.keep(|keeper| keeper.to_top), Some(false));
     s.press("Remove extra spaces");
     assert!(s.app.engine.rules.lock().unwrap().trim);
+    // The last one is below the edge.
+    s.wheel(-20.0);
+    s.wait(0.5);
+    s.press("Keep bold");
+    assert!(!s.app.engine.rules.lock().unwrap().style && !saved(&s).style);
     let there = saved(&s);
     assert_eq!((there.largest, there.to_top, there.trim), (5, false, true));
     // The same switch everywhere.
@@ -804,6 +829,40 @@ fn a_pick_after_the_keys_is_pasted() {
 }
 
 #[test]
+fn enter_right_after_the_keys_pastes_the_newest() {
+    // Of its own: other tests paste at the same time.
+    static PASTES: AtomicUsize = AtomicUsize::new(0);
+    let mut s = Screen::full(1.0);
+    s.app.paste = |_| {
+        PASTES.fetch_add(1, Relaxed);
+    };
+    let all = s.clips();
+    let Body::Text(newest) = &all.iter().max_by_key(|clip| clip.at).unwrap().body else { panic!("the newest isn't text") };
+    // Also once the mouse has moved, which puts the arrows' light out.
+    for (times, moved) in [(1, false), (2, true)] {
+        s.open_by_keys();
+        assert_eq!(s.app.chosen, Some(0));
+        if moved {
+            s.point(row(3, 100.0));
+            s.point(row(4, 100.0));
+            assert_eq!(s.app.chosen, None);
+        }
+        s.key(Key::Enter);
+        assert_eq!(s.put(), *newest);
+        assert_eq!(PASTES.load(Relaxed), times);
+        s.wait(1.0);
+    }
+    // The first press of an arrow goes to the second one.
+    s.open_by_keys();
+    s.key(Key::ArrowDown);
+    assert_eq!(s.app.chosen, Some(1));
+    // Opened by its icon, nothing is chosen and Enter does nothing.
+    s.open(false);
+    s.key(Key::Enter);
+    assert!(s.app.chosen.is_none() && !s.app.closed && !s.app.leaving);
+}
+
+#[test]
 fn the_keys_open_the_history_over_the_settings() {
     let mut s = Screen::full(1.0);
     s.settings(Section::About);
@@ -894,7 +953,9 @@ fn the_rest_of_general_works() {
     s.press("Mouse");
     assert!(saved(&s).at_mouse);
     s.press("Taskbar");
-    assert!(!saved(&s).at_mouse);
+    assert!(!saved(&s).at_mouse && !saved(&s).at_text);
+    s.press("Text cursor");
+    assert!(!saved(&s).at_mouse && saved(&s).at_text);
     for (name, height) in [("Short", Height::Short), ("Tall", Height::Tall)] {
         s.settings(Section::General);
         s.press(name);
@@ -1154,7 +1215,7 @@ fn what_is_new_shows_up_while_it_is_open() {
     let mut s = Screen::full(1.0);
     s.app.keep(|keeper| keeper.add(New::Text("Brand new".into()), demo::source("Notes"), NOW)).unwrap().unwrap();
     s.wait(0.1);
-    assert_eq!(s.words()[6], "Brand new");
+    assert_eq!(s.words()[5], "Brand new");
 }
 
 #[test]
@@ -1163,6 +1224,206 @@ fn eight_rows_of_text_fit_exactly() {
     s.app.keep(|keeper| (0..12).for_each(|at| drop(keeper.add(New::Text(format!("Line {at}")), demo::source("Notes"), NOW).unwrap())));
     s.open(false);
     assert_eq!(s.app.high, 8.0 * 38.0);
+}
+
+// ------------------------------------------------------------ one copy, all of it
+
+const LONG: &str = "Thanks Robin, see you all on Thursday at six. I’ll bring the projector and the long cable.";
+
+/// Finds it, and opens it with the other mouse button.
+fn look(s: &mut Screen, words: &str) {
+    s.write(words);
+    s.other_click(row(0, 100.0));
+    s.wait(0.5);
+    assert_eq!(s.app.page, Page::Copy);
+}
+
+#[test]
+fn the_other_mouse_button_shows_all_of_a_copy() {
+    let mut s = Screen::full(1.0);
+    look(&mut s, "Robin");
+    assert_eq!(s.words(), ["Mail", "9 hours ago", LONG, "Copy"], "opened by the icon there's nobody to paste to");
+    let text = s.texts.iter().find(|(text, _)| text == LONG).unwrap().1;
+    assert!(text.height() > 40.0, "it isn't all there: {text:?}");
+    assert!(s.board.0.lock().unwrap().all.is_empty() && !s.away(), "it was picked");
+    // Back to what was found.
+    s.key(Key::Escape);
+    assert_eq!((s.app.page, s.app.search.as_str(), s.app.shown.len()), (Page::History, "Robin", 1));
+    s.key(Key::ArrowDown);
+    s.key(Key::ArrowRight);
+    assert_eq!(s.app.page, Page::Copy);
+    s.key(Key::ArrowLeft);
+    assert!(s.app.page == Page::History && s.app.opened.is_none());
+    // With the keyboard back where it was.
+    s.key(Key::Backspace);
+    assert_eq!(s.app.search, "Robi");
+}
+
+#[test]
+fn a_copy_is_pasted_or_only_copied_from_its_page() {
+    // Of its own: other tests paste at the same time.
+    static PASTES: AtomicUsize = AtomicUsize::new(0);
+    let mut s = Screen::full(1.0);
+    s.app.paste = |_| {
+        PASTES.fetch_add(1, Relaxed);
+    };
+    // Pressed on purpose, it's pasted whatever a click in the list does.
+    s.app.prefs.paste = false;
+    for (press, pastes) in [("Copy", 0), ("Paste", 1)] {
+        s.open_by_keys();
+        look(&mut s, "Robin");
+        s.click(s.at(press));
+        assert_eq!((s.put().as_str(), PASTES.load(Relaxed)), (LONG, pastes), "{press}");
+        s.wait(0.5);
+        assert!(s.away() && s.app.opened.is_none());
+    }
+    s.open_by_keys();
+    look(&mut s, "Robin");
+    s.key(Key::Enter);
+    s.put();
+    assert_eq!((PASTES.load(Relaxed), BACK.get()), (2, 3));
+    s.open(false);
+    s.press("Images");
+    s.other_click(row(0, 40.0));
+    s.sharp();
+    s.click(s.at("Copy"));
+    assert_eq!(s.put(), "");
+    assert!(s.board.0.lock().unwrap().all.iter().any(|(format, _)| *format == Format::Png));
+}
+
+#[test]
+fn a_link_opens_in_the_browser() {
+    thread_local! { static WENT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let mut s = Screen::full(1.0);
+    s.app.browse = |to| WENT.with_borrow_mut(|all| all.push(to.into()));
+    s.app.keep(|keeper| keeper.add(New::Text(" www.example.org/a?b=1 ".into()), demo::source("Notes"), NOW)).unwrap().unwrap();
+    for words in ["example.org", "old-lighthouse"] {
+        s.open_by_keys();
+        look(&mut s, words);
+        assert!(s.has("Paste") && WENT.with_borrow(|all| !all.iter().any(|to| to.contains(words))));
+        s.press("Open");
+        assert!(s.away() && s.board.0.lock().unwrap().all.is_empty());
+    }
+    assert_eq!(WENT.take(), ["https://www.example.org/a?b=1", "https://maps.example.com/eastbridge/old-lighthouse"]);
+    assert_eq!(BACK.get(), 0, "the keyboard is the browser's");
+}
+
+#[test]
+fn a_copy_is_pinned_and_deleted_from_its_page() {
+    let mut s = Screen::full(1.0);
+    look(&mut s, "Robin");
+    let tool = |s: &Screen, from_right: f32| pos2(s.size().x - ROOM - from_right, ROOM + 26.0);
+    s.click(tool(&s, 57.0));
+    s.wait(0.5);
+    let robin = |s: &Screen| s.clips().into_iter().find(|clip| clip.body.text() == Some(LONG));
+    assert!(robin(&s).unwrap().pinned && s.app.page == Page::Copy);
+    s.click(tool(&s, 57.0));
+    s.wait(0.5);
+    assert!(!robin(&s).unwrap().pinned);
+    s.click(tool(&s, 25.0));
+    s.wait(0.5);
+    assert!(robin(&s).is_none() && s.app.page == Page::History && s.has("Nothing found"));
+    s.press("Clear search");
+    look(&mut s, "lemons");
+    s.key(Key::Delete);
+    assert_eq!((s.clips().len(), s.app.page), (13, Page::History));
+}
+
+#[test]
+fn a_copy_that_goes_while_it_is_looked_at_takes_its_page_along() {
+    let mut s = Screen::full(1.0);
+    look(&mut s, "Robin");
+    s.app.keep(|keeper| keeper.clear(true, NOW)).unwrap().unwrap();
+    s.wait(0.5);
+    assert!(s.app.page == Page::History && s.app.opened.is_none() && !s.has("Thanks"));
+    // Nor is anything of it left once the popup is closed.
+    let mut s = Screen::full(1.0);
+    look(&mut s, "Robin");
+    s.tell.send(Event::Locked).unwrap();
+    let ctx = s.ctx.clone();
+    s.app.take_events(&ctx);
+    assert!(s.app.opened.is_none());
+    s.open(false);
+    assert!(s.app.page == Page::History && s.has(FIRST_LINE));
+}
+
+#[test]
+fn a_long_copy_scrolls_and_the_list_stays_where_it_was() {
+    let mut s = Screen::full(1.0);
+    let many: String = (0..90).map(|at| format!("Line number {at} of a long one\n")).collect();
+    s.app.keep(|keeper| keeper.add(New::Text(many), demo::source("Notes"), 1)).unwrap().unwrap();
+    s.open(false);
+    s.point(row(3, 100.0));
+    for _ in 0..30 {
+        s.wheel(-1.0);
+    }
+    s.wait(0.5);
+    let scroll = s.app.scroll;
+    assert!(scroll > 100.0);
+    let last = s.at("12 Harbour");
+    s.other_click(last);
+    s.wait(0.5);
+    assert!(s.has("12 Harbour") && s.app.scroll == 0.0);
+    s.key(Key::Escape);
+    assert_eq!((s.app.scroll, s.at("12 Harbour")), (scroll, last));
+    look(&mut s, "Line number 89");
+    let sheet = Rect::from_min_size(Pos2::ZERO, s.size()).shrink(ROOM);
+    assert!((sheet.height() - (52.0 + 300.0 + 10.0 + 38.0 + 10.0)).abs() < 1.0, "{sheet:?}");
+    s.point(sheet.center());
+    for _ in 0..60 {
+        s.wheel(-1.0);
+    }
+    s.wait(0.5);
+    // 90 lines of 20, and as much under the last one as over the first.
+    assert!((s.app.scroll - (90.0 * 20.0 + 2.0 * 14.0 - 300.0)).abs() < 24.0, "{}", s.app.scroll);
+}
+
+#[test]
+fn far_too_much_text_is_shown_as_far_as_it_goes() {
+    let mut s = Screen::full(1.0);
+    s.app.keep(|keeper| keeper.add(New::Text("wort ".repeat(400_000)), demo::source("Notes"), NOW)).unwrap().unwrap();
+    s.open(false);
+    let start = Instant::now();
+    s.other_click(row(0, 100.0));
+    s.wait(0.5);
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    assert!(s.words()[2].ends_with("Only the start is shown") && s.words()[2].chars().count() < 20_100);
+    // All of it is copied all the same.
+    s.click(s.at("Copy"));
+    assert_eq!(s.put().len(), 2_000_000);
+}
+
+#[test]
+fn a_page_of_its_own_stays_inside_and_rests() {
+    let mut s = Screen::full(1.0);
+    s.app.keep(|keeper| {
+        keeper.add(New::Text(format!("zz {}", "W".repeat(900))), demo::source("A program with a name that goes on and on and on"), NOW).unwrap();
+        keeper.add(New::Text(format!("https://zz.{}.example/{}", "w".repeat(60), "x".repeat(300))), demo::source("Notes"), NOW).unwrap();
+        keeper.add(New::Text("zz\r\n\t多行 العربية\r\nthird".into()), Source::default(), NOW).unwrap();
+        keeper.add(New::Files((0..40).map(|at| format!("C:\\zz {}{at}.txt", "long ".repeat(20))).collect()), demo::source("Files"), NOW).unwrap();
+    });
+    for at in 0..4 {
+        for keys in [false, true] {
+            if keys { s.open_by_keys() } else { s.open(false) }
+            s.write("zz");
+            s.other_click(row(at, 60.0));
+            s.wait(1.0);
+            let sheet = Rect::from_min_size(Pos2::ZERO, s.size()).shrink(ROOM + 8.0);
+            for (i, (text, rect)) in s.texts.iter().enumerate() {
+                assert!(sheet.contains_rect(*rect), "{text} sticks out: {rect:?}");
+                assert!(s.texts[i + 1..].iter().all(|(_, other)| !other.shrink(1.0).intersects(*rect)), "{text} runs into something");
+            }
+            assert!(s.delay > Duration::from_secs(3600), "it wants another frame in {:?}", s.delay);
+        }
+    }
+}
+
+#[test]
+fn the_gear_opens_the_settings() {
+    let mut s = Screen::full(1.0);
+    s.click(pos2(s.size().x - ROOM - 26.0, ROOM + 24.0));
+    s.wait(0.5);
+    assert!(s.app.settings.is_some_and(|settings| settings.section == Section::General));
 }
 
 /// Every page of the settings, and every question.

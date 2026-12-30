@@ -278,9 +278,9 @@ impl App {
                 self.prefs.paste = at == 0;
                 self.changed();
             }
-            if let Some(at) = choice(part, rows(room, y, 2, 1.0), (Icon::Mouse, VIOLET, "Open at", true), &["Taskbar", "Mouse"], usize::from(self.prefs.at_mouse)) {
-                self.prefs.at_mouse = at == 1;
-                platform::open_at_mouse(self.prefs.at_mouse);
+            if let Some(at) = choice(part, rows(room, y, 2, 1.0), (Icon::Mouse, VIOLET, "Open at", true), &["Text cursor", "Taskbar", "Mouse"], if self.prefs.at_mouse { 2 } else { usize::from(!self.prefs.at_text) }) {
+                (self.prefs.at_text, self.prefs.at_mouse) = (at == 0, at == 2);
+                self.place_keys();
                 self.changed();
             }
         }
@@ -404,7 +404,7 @@ impl App {
 
     fn history_page(&mut self, ui: &egui::Ui, room: Rect) {
         title(ui, room, "History");
-        let long = 92.0 + 12.0 + 4.0 * LINE + 10.0 + LINE * (1.0 + 3.0 * self.advanced_open(ui.ctx()));
+        let long = 92.0 + 12.0 + 4.0 * LINE + 10.0 + LINE * (1.0 + 4.0 * self.advanced_open(ui.ctx()));
         let (ui, top) = self.rolled(ui, room.with_min_y(room.top() + 45.0), long);
         let ui = &ui;
         let hero = Rect::from_min_size(pos2(room.left(), top), vec2(room.width(), 92.0));
@@ -447,7 +447,7 @@ impl App {
             self.changed();
         }
         let y = y + 4.0 * LINE + 10.0;
-        let Some(part) = &self.advanced(ui, room, y, 3) else { return };
+        let Some(part) = &self.advanced(ui, room, y, 4) else { return };
         let on = LARGEST.iter().position(|most| *most == self.prefs.largest).unwrap_or(3);
         if let Some(at) = choice(part, rows(room, y, 1, 1.0), (Icon::Image, LEAF, "Largest image", true), &["5 MB", "10 MB", "20 MB", "40 MB"], on) {
             self.prefs.largest = LARGEST[at];
@@ -459,6 +459,10 @@ impl App {
         }
         if line(part, rows(room, y, 3, 1.0), &Line { icon: Icon::Space, colour: TEAL, words: "Remove extra spaces around text", end: End::Switch(self.prefs.trim), below: true }).clicked() {
             self.prefs.trim ^= true;
+            self.changed();
+        }
+        if line(part, rows(room, y, 4, 1.0), &Line { icon: Icon::Letters, colour: ORANGE, words: "Keep bold, colours and links", end: End::Switch(self.prefs.style), below: true }).clicked() {
+            self.prefs.style ^= true;
             self.changed();
         }
     }
@@ -721,7 +725,7 @@ impl App {
             Ask::Reset { .. } => {
                 self.prefs = self.prefs.reset();
                 self.updates.turn(false);
-                platform::open_at_mouse(self.prefs.at_mouse);
+                self.place_keys();
                 self.set_keys(self.prefs.keys);
                 self.changed();
                 self.tidy();

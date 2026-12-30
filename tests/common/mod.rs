@@ -52,3 +52,12 @@ impl Guard for Pretend {
 pub fn app(name: &str) -> Source {
     Source { name: name.into(), path: format!("C:\\Made up\\{}.exe", name.to_lowercase()) }
 }
+
+/// Text as a browser copies it, with this in bold.
+pub fn bold(words: &str) -> Vec<u8> {
+    let body = format!("<html><body><!--StartFragment--><b style=\"color:#3f82ee\">{words}</b><!--EndFragment--></body></html>");
+    let (start, end) = (105 + body.find("<b ").unwrap(), 105 + body.find("<!--End").unwrap());
+    let head = format!("Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{start:010}\r\nEndFragment:{end:010}\r\n", 105, 105 + body.len());
+    assert_eq!(head.len(), 105);
+    format!("{head}{body}\0").into_bytes()
+}

@@ -360,6 +360,7 @@ impl Worker {
             Job::New(taken) => {
                 let new = match taken.raw {
                     Raw::Text(text) => New::Text(text),
+                    Raw::Styled(text, style) => New::Styled(text, style),
                     Raw::Files(paths) => New::Files(paths),
                     picture => match shapes::shot(&picture) {
                         Some(shot) if shot.png.len() > self.rules.lock().unwrap().most_picture => return Ok(()),
@@ -418,6 +419,12 @@ impl Worker {
                 Body::Picture { .. } => Some(keeper.picture(id, false).ok_or("That image can’t be read any more")?),
                 other => {
                     all.push((Format::Text, shapes::text_bytes(other.text().unwrap_or_default())));
+                    // Whoever pastes takes the best they understand.
+                    if self.rules.lock().unwrap().style
+                        && let Some(style) = keeper.style(id)
+                    {
+                        all.push((Format::Html, style));
+                    }
                     None
                 }
             }

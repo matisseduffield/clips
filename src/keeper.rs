@@ -31,8 +31,12 @@ impl Default for Limits {
 /// What's pinned is never dropped, so it can only be this much, and half of any limit. There's always room for something new.
 const PINS: usize = 200;
 
+/// All that's kept of what text looks like. Over that, the oldest are plain text from then on.
+const STYLES: u64 = 64 * 1024 * 1024;
+
 pub enum New {
     Text(String),
+    Styled(String, Zeroizing<Vec<u8>>),
     Files(Vec<String>),
     Picture(Shot),
 }
@@ -105,7 +109,8 @@ impl Keeper {
             // If something holds on to it, it goes with the next one.
             let _ = vault::drop_previous(&self.folder);
         }
-        for clip in gone.filter(|clip| matches!(clip.body, Body::Picture { .. })) {
+        let files: HashSet<&str> = self.contents.clips.iter().filter(|clip| clip.has_file()).map(|clip| clip.id.as_str()).collect();
+        for clip in before.clips.iter().filter(|clip| clip.has_file() && !files.contains(clip.id.as_str())) {
             vault::drop_picture(&self.folder, &clip.id);
         }
         copied
@@ -113,6 +118,10 @@ impl Keeper {
 
     /// Puts it on top. If it's there already, that one moves up. Gives back its id.
     pub fn add(&mut self, new: New, source: Source, now: u64) -> Result<String, String> {
+        let (new, style) = match new {
+            New::Styled(text, style) => (New::Text(text), Some(style)),
+            other => (other, None),
+        };
         let same = self.contents.clips.iter().position(|clip| match (&new, &clip.body) {
             (New::Text(text), body) => body.text() == Some(text),
             (New::Files(paths), Body::Files(there)) => paths == there,
@@ -126,6 +135,15 @@ impl Keeper {
             if self.to_top {
                 (clip.at, clip.source) = (now, source);
             }
+            if matches!(new, New::Text(_)) && !self.looks_like(&clip, style.as_deref()) {
+                clip.styled = 0;
+                // A file never changes, as backups count on that, so with another look it's another one.
+                if let Some(style) = &style
+                    && let Some((id, long)) = self.save_style(style, now)
+                {
+                    (clip.id, clip.styled) = (id, long);
+                }
+            }
             let id = clip.id.clone();
             // One whose file was lost or damaged is whole again.
             if let New::Picture(shot) = &new
@@ -137,33 +155,66 @@ impl Keeper {
             match new {
                 New::Text(mut text) => text.zeroize(),
                 New::Files(mut paths) => paths.zeroize(),
-                New::Picture(_) => {}
+                New::Picture(_) | New::Styled(..) => {}
             }
             self.trim(&mut next, now);
-            return self.save(next, now).map(|()| id);
+            let saved = self.save(next, now);
+            if self.get(&id).is_none() {
+                vault::drop_picture(&self.folder, &id);
+            }
+            return saved.map(|()| id);
         }
-        let id = vault::new_id()?;
+        let (id, styled) = match style.and_then(|style| self.save_style(&style, now)) {
+            Some(both) => both,
+            None => (vault::new_id()?, 0),
+        };
         let body = match new {
-            New::Text(text) => Body::of_text(text),
+            New::Text(text) | New::Styled(text, _) => Body::of_text(text),
             New::Files(paths) => Body::Files(paths),
             New::Picture(shot) => {
-                if self.vault.seen().is_none() {
-                    // A picture without any list looks like damage, should the PC stop before that's saved.
-                    self.save(self.contents.clone(), now)?;
-                }
+                self.begin(now)?;
                 self.save_shot(&id, &shot)?;
                 Body::Picture { wide: shot.wide, high: shot.high, bytes: (shot.png.len() + shot.small.len()) as u64, hash: shot.hash }
             }
         };
-        let picture = matches!(body, Body::Picture { .. });
-        next.clips.insert(0, Clip { id: id.clone(), at: now, fresh: now, source, pinned: false, body });
+        let clip = Clip { id: id.clone(), at: now, fresh: now, source, pinned: false, body, styled };
+        let has_file = clip.has_file();
+        next.clips.insert(0, clip);
         self.trim(&mut next, now);
         let saved = self.save(next, now);
         // It wasn't saved, or there was no room for it.
-        if picture && self.get(&id).is_none() {
+        if has_file && self.get(&id).is_none() {
             vault::drop_picture(&self.folder, &id);
         }
         saved.map(|()| id)
+    }
+
+    /// A picture without any list looks like damage, should the PC stop before that's saved.
+    fn begin(&mut self, now: u64) -> Result<(), String> {
+        if self.vault.seen().is_none() { self.save(self.contents.clone(), now) } else { Ok(()) }
+    }
+
+    fn looks_like(&self, clip: &Clip, style: Option<&Vec<u8>>) -> bool {
+        match style {
+            None => clip.styled == 0,
+            Some(style) => clip.styled == style.len() as u64 && self.picture(&clip.id, false).is_some_and(|there| *there == *style),
+        }
+    }
+
+    /// Into a file of its own, whose name and size this gives back. If that can't be saved, the words are still worth keeping.
+    fn save_style(&mut self, style: &[u8], now: u64) -> Option<(String, u64)> {
+        self.begin(now).ok()?;
+        let id = vault::new_id().ok()?;
+        if self.vault.save_picture(&self.folder, &id, false, style).is_err() {
+            vault::drop_picture(&self.folder, &id);
+            return None;
+        }
+        Some((id, style.len() as u64))
+    }
+
+    /// What this one's text looks like, as it lay on the clipboard. None if it's plain, or its file is gone or damaged.
+    pub fn style(&self, id: &str) -> Option<Zeroizing<Vec<u8>>> {
+        self.get(id).filter(|clip| clip.styled > 0).and_then(|_| self.picture(id, false))
     }
 
     fn save_shot(&self, id: &str, shot: &Shot) -> Result<(), String> {
@@ -204,6 +255,16 @@ impl Keeper {
             }
             stays
         });
+        let mut left = STYLES;
+        // The pinned ones first, and the rest from the newest on.
+        for pinned in [true, false] {
+            for clip in contents.clips.iter_mut().filter(|clip| clip.pinned == pinned) {
+                match left.checked_sub(clip.styled) {
+                    Some(rest) => left = rest,
+                    None => clip.styled = 0,
+                }
+            }
+        }
     }
 
     /// How many would have to go by these limits.
@@ -219,7 +280,7 @@ impl Keeper {
         for clip in &self.contents.clips {
             let kind = [Filter::Text, Filter::Links, Filter::Images, Filter::Files].iter().position(|kind| kind.fits(&clip.body)).unwrap_or(0);
             sums.0[kind] += 1;
-            sums.1 += clip.body.weight() as u64 + if let Body::Picture { bytes, .. } = clip.body { bytes } else { 0 };
+            sums.1 += clip.body.weight() as u64 + clip.styled + if let Body::Picture { bytes, .. } = clip.body { bytes } else { 0 };
         }
         sums
     }

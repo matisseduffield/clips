@@ -2,6 +2,8 @@
 
 /// The clipboard, a made-up one, and which copies are left alone.
 pub mod board;
+/// Where someone is typing.
+pub mod caret;
 pub mod clip;
 /// Whether what it says can be believed.
 pub mod clock;

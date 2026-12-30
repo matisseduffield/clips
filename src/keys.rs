@@ -98,6 +98,34 @@ impl Keys {
     }
 }
 
+/// How often Clips has pressed the key that nobody has and hasn't heard of it yet. Others press that key too: Smooth, and most programs
+/// that change what keys do, each time the Windows key is let go, so that the Start menu stays shut. It only means Windows + V if Clips
+/// has just seen a V.
+#[derive(Debug, Default, PartialEq)]
+pub struct Expected(u32);
+
+impl Expected {
+    pub fn pressed(&mut self) {
+        self.0 += 1;
+    }
+
+    /// Windows says that it was pressed. Whether that was on Clips' account.
+    pub fn came(&mut self) -> bool {
+        let ours = self.0 > 0;
+        self.0 = self.0.saturating_sub(1);
+        ours
+    }
+
+    /// It has been too long. Whether there was still one to come.
+    pub fn over(&mut self) -> bool {
+        std::mem::take(&mut self.0) > 0
+    }
+
+    pub fn none(&self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// How long Windows waits before a held key repeats: a quarter of a second up to a whole one, and a little to spare.
 fn first_repeat() -> u32 {
     let mut step = 3u32;
@@ -112,6 +140,8 @@ const NOBODY: u16 = 0xE8;
 /// The names of what's been asked for: Windows and V, then Windows and that key, with any of Alt, Ctrl and Shift.
 const PLAIN: i32 = 1;
 const ASIDE: i32 = 2;
+/// How long to wait for Windows to say so, in milliseconds. It doesn't if the Windows key was let go just before.
+const PATIENCE: u32 = 250;
 const GO: u32 = WM_APP;
 const AGAIN: u32 = WM_APP + 1;
 
@@ -134,6 +164,9 @@ unsafe extern "system" fn seen(code: i32, message: WPARAM, event: LPARAM) -> LRE
                 if answer != Answer::Pass {
                     return 1;
                 }
+            } else if key.vkCode == u32::from(NOBODY) && key.dwExtraInfo != OWN && message as u32 == WM_KEYDOWN {
+                // Another program listens to the Windows key, and may have been asked before Clips. Not the next time.
+                PostThreadMessageW(GetCurrentThreadId(), AGAIN, 0, 0);
             }
         }
         CallNextHookEx(ptr::null_mut(), code, message, event)
@@ -144,6 +177,17 @@ fn press(key: u16) {
     let of = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: OWN } } };
     let both = [of(0), of(KEYEVENTF_KEYUP)];
     unsafe { SendInput(2, both.as_ptr(), size_of::<INPUT>() as i32) };
+}
+
+/// Asks to be told when the key that nobody has is pressed along with the Windows key. Only while Clips is about to press it: at any
+/// other time it's someone else's. All or none.
+fn expect(on: bool) -> bool {
+    let all = |id: u32| ASIDE + id as i32;
+    let took = !on || (0..8u32).all(|held| unsafe { RegisterHotKey(ptr::null_mut(), all(held), MOD_WIN | MOD_NOREPEAT | held, u32::from(NOBODY)) } != 0);
+    if !on || !took {
+        (0..8).for_each(|held| _ = unsafe { UnregisterHotKey(ptr::null_mut(), all(held)) });
+    }
+    on && took
 }
 
 /// The thread that has the keys, and what ends it.
@@ -172,8 +216,8 @@ pub fn set(on: bool, open: fn()) -> bool {
         let mut message: MSG = std::mem::zeroed();
         // Gives the thread its queue, without which nothing can be posted to it.
         PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        KEYS.set(Keys::new(first_repeat()));
         let listen = || {
-            KEYS.set(Keys::new(first_repeat()));
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(seen), GetModuleHandleW(ptr::null()), 0)
         };
         let mut hook = if RegisterHotKey(ptr::null_mut(), PLAIN, MOD_WIN | MOD_NOREPEAT, u32::from(VK_V)) != 0 {
@@ -190,14 +234,20 @@ pub fn set(on: bool, open: fn()) -> bool {
         // Pressing the key that nobody has does three things. The Windows key wasn't pressed alone, so the Start menu stays shut when
         // it's let go. Windows tells Clips that its keys were pressed, and only then lets it come to the front. And it says whether
         // Ctrl, Alt or Shift is held too: those are other shortcuts, and they get their V back.
-        let asides = if hook.is_some() { (0..8u32).filter(|held| RegisterHotKey(ptr::null_mut(), ASIDE + *held as i32, MOD_WIN | MOD_NOREPEAT | held, u32::from(NOBODY)) != 0).count() } else { 0 };
+        let (mut expected, mut alone, mut timer) = (Expected::default(), true, 0);
         let _ = send.send(Some(GetCurrentThreadId()));
         while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
             match message.message {
-                GO if asides == 8 => press(NOBODY),
                 GO => {
-                    press(NOBODY);
-                    open();
+                    alone = [VK_CONTROL, VK_SHIFT, VK_MENU].iter().all(|key| GetAsyncKeyState(i32::from(*key)) >= 0);
+                    if !expected.none() || expect(true) {
+                        expected.pressed();
+                        timer = SetTimer(ptr::null_mut(), timer, PATIENCE, None);
+                        press(NOBODY);
+                    } else {
+                        press(NOBODY);
+                        open();
+                    }
                 }
                 AGAIN if let Some(old) = hook => {
                     let new = listen();
@@ -207,21 +257,35 @@ pub fn set(on: bool, open: fn()) -> bool {
                     }
                 }
                 WM_HOTKEY if message.wParam as i32 == PLAIN => open(),
-                WM_HOTKEY if message.wParam as i32 == ASIDE => {
-                    if asides == 8 {
+                WM_HOTKEY if expected.came() => {
+                    if message.wParam as i32 == ASIDE {
                         open();
+                    } else {
+                        press(VK_V);
+                    }
+                    if expected.none() {
+                        expect(false);
+                        KillTimer(ptr::null_mut(), timer);
                     }
                 }
-                WM_HOTKEY => press(VK_V),
+                WM_TIMER => {
+                    KillTimer(ptr::null_mut(), timer);
+                    if expected.over() {
+                        expect(false);
+                        // The Windows key was let go before Windows could say so. With another key held it may have been another shortcut.
+                        if alone {
+                            open();
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         if let Some(hook) = hook {
             UnhookWindowsHookEx(hook);
         }
-        for id in PLAIN..ASIDE + 8 {
-            UnregisterHotKey(ptr::null_mut(), id);
-        }
+        UnregisterHotKey(ptr::null_mut(), PLAIN);
+        expect(false);
     });
     match receive.recv() {
         Ok(Some(id)) => {

@@ -57,7 +57,9 @@ pub struct Prefs {
     pub keys: bool,
     /// What's picked goes straight into the program that was in front.
     pub paste: bool,
-    /// Those keys open it where the mouse is.
+    /// Those keys open it where someone is typing, if they are.
+    pub at_text: bool,
+    /// Or where the mouse is, whatever the other one says.
     pub at_mouse: bool,
     pub height: Height,
     pub sounds: bool,
@@ -69,6 +71,8 @@ pub struct Prefs {
     pub after: u64,
     pub to_top: bool,
     pub trim: bool,
+    /// Text keeps its bold, colours and links.
+    pub style: bool,
     pub advanced: bool,
     pub anchor: Option<(i32, i32)>,
     /// They're there, but couldn't be read yet. Until they are, these stand in for them and are never saved.
@@ -94,6 +98,7 @@ impl Default for Prefs {
             hidden: false,
             keys: true,
             paste: true,
+            at_text: true,
             at_mouse: false,
             height: Height::Normal,
             sounds: false,
@@ -103,6 +108,7 @@ impl Default for Prefs {
             after: 2,
             to_top: true,
             trim: false,
+            style: true,
             advanced: false,
             anchor: None,
             unread: false,
@@ -165,6 +171,7 @@ impl Prefs {
             hidden: switch("hidden", false),
             keys: switch("keys", true),
             paste: switch("paste", true),
+            at_text: switch("at_text", true),
             at_mouse: switch("at_mouse", false),
             height: read(&all, "height").unwrap_or_default(),
             sounds: switch("sounds", false),
@@ -175,6 +182,7 @@ impl Prefs {
             after: read(&all, "after").filter(|after| AFTER.contains(after)).unwrap_or(usual.after),
             to_top: switch("to_top", true),
             trim: switch("trim", false),
+            style: switch("style", true),
             advanced: switch("advanced", false),
             anchor: read(&all, "anchor").flatten(),
             unread: false,
@@ -198,6 +206,7 @@ impl Prefs {
             paused: self.paused,
             until: self.until,
             trim: self.trim,
+            style: self.style,
             most_picture: self.largest << 20,
             after: (self.after * 1000).max(LATELY),
         }

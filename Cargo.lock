@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "clips"
-version = "0.3.3"
+version = "0.5.0"
 dependencies = [
  "chacha20poly1305",
  "eframe",
@@ -605,6 +605,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "windows",
  "windows-sys 0.61.2",
  "winresource",
  "zeroize",
@@ -1210,6 +1211,7 @@ dependencies = [
  "hashbrown",
  "log",
  "peniko",
+ "png",
  "skrifa",
  "smallvec",
  "vello_common",
@@ -2178,6 +2180,7 @@ name = "popup"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "epaint",
  "raw-window-handle",
  "renew",
  "windows-sys 0.61.2",
@@ -2876,6 +2879,7 @@ dependencies = [
  "guillotiere",
  "log",
  "peniko",
+ "png",
  "smallvec",
  "thiserror 2.0.24",
 ]
@@ -2891,6 +2895,7 @@ dependencies = [
  "fearless_simd_macros",
  "glifo",
  "hashbrown",
+ "png",
  "vello_common",
 ]
 

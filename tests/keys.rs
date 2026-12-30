@@ -1,5 +1,5 @@
 //! What happens to V. No key is really pressed and none is listened to, but for the one that's only for when it's asked for.
-use clips::keys::{Answer::{self, *}, Keys};
+use clips::keys::{Answer::{self, *}, Expected, Keys};
 
 /// Each press or release, the milliseconds since the last, and whether the Windows key was held.
 fn run(all: &[(bool, u32, bool)]) -> Vec<Answer> {
@@ -88,5 +88,153 @@ fn windows_lets_them_be_taken_and_given_back() {
         assert!(clips::keys::set(true, || {}), "asking again changes nothing");
         clips::keys::again();
         assert!(clips::keys::set(false, || {}));
+    }
+}
+
+#[test]
+fn the_key_that_nobody_has_only_counts_if_clips_pressed_it() {
+    let mut expected = Expected::default();
+    // As Smooth presses it, each time the Windows key is let go.
+    assert!(!expected.came() && !expected.came() && !expected.over());
+    expected.pressed();
+    assert!(expected.came() && expected.none() && !expected.came());
+    // Pressed twice before the first was heard of, and one that never came.
+    expected.pressed();
+    expected.pressed();
+    assert!(expected.came() && !expected.none() && expected.over() && expected.none());
+    assert!(!expected.over() && !expected.came());
+}
+
+mod real {
+    //! With Windows itself, so keys are really pressed. Beside Clips there's another listener that does as Smooth does.
+    use std::{ptr, sync::atomic::{AtomicBool, AtomicU32, Ordering::*}, thread, time::Duration};
+    use windows_sys::Win32::{System::Threading::GetCurrentThreadId, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
+
+    const THEIRS: usize = 77;
+    const V: u16 = 0x56;
+    static OPENED: AtomicU32 = AtomicU32::new(0);
+    /// What the other listener saw of V, of the Windows key and of a letter.
+    static SEEN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+    static USED: AtomicBool = AtomicBool::new(false);
+    /// How often their own menu opened, and their own list of copies.
+    static MENU: AtomicU32 = AtomicU32::new(0);
+    static LIST: AtomicU32 = AtomicU32::new(0);
+
+    fn send(key: u16, down: bool, from: usize) {
+        let flags = if down { 0 } else { KEYEVENTF_KEYUP };
+        let one = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: from } } };
+        assert_eq!(unsafe { SendInput(1, &one, size_of::<INPUT>() as i32) }, 1);
+    }
+
+    unsafe extern "system" fn theirs(code: i32, message: usize, event: isize) -> isize {
+        let key = unsafe { &*(event as *const KBDLLHOOKSTRUCT) };
+        let down = matches!(message as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if code == 0 && key.dwExtraInfo != THEIRS {
+            let windows = unsafe { GetAsyncKeyState(i32::from(VK_LWIN)) } < 0;
+            match key.vkCode as u16 {
+                VK_LWIN => {
+                    SEEN[1].fetch_add(1, SeqCst);
+                    if down {
+                        USED.store(false, SeqCst);
+                    } else if !USED.load(SeqCst) {
+                        MENU.fetch_add(1, SeqCst);
+                        send(0xE8, true, THEIRS);
+                        send(0xE8, false, THEIRS);
+                    }
+                }
+                V => {
+                    SEEN[0].fetch_add(1, SeqCst);
+                    if windows && down {
+                        LIST.fetch_add(1, SeqCst);
+                        return 1;
+                    }
+                }
+                0x41 => _ = SEEN[2].fetch_add(1, SeqCst),
+                _ if down => USED.store(true, SeqCst),
+                _ => {}
+            }
+        }
+        unsafe { CallNextHookEx(ptr::null_mut(), code, message, event) }
+    }
+
+    /// Runs the other listener until what comes back is called.
+    fn listen() -> impl FnOnce() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || unsafe {
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(theirs), ptr::null_mut(), 0);
+            assert!(!hook.is_null());
+            send.send(GetCurrentThreadId()).unwrap();
+            let mut message = std::mem::zeroed();
+            while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {}
+            UnhookWindowsHookEx(hook);
+        });
+        let id = receive.recv().unwrap();
+        move || {
+            unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
+            thread.join().unwrap();
+        }
+    }
+
+    /// Presses these, `+` for down and `-` for up, and says how often Clips opened.
+    fn keys(all: &str) -> u32 {
+        OPENED.store(0, SeqCst);
+        for one in all.split(' ') {
+            let key = match &one[1..] { "win" => VK_LWIN, "v" => V, "a" => 0x41, "ctrl" => VK_LCONTROL, "shift" => VK_LSHIFT, "alt" => VK_LMENU, "nobody" => 0xE8, _ => panic!("{one}") };
+            send(key, one.starts_with('+'), 1);
+            thread::sleep(Duration::from_millis(15));
+        }
+        thread::sleep(Duration::from_millis(400));
+        for key in [VK_LWIN, V, VK_LCONTROL, VK_LSHIFT, VK_LMENU] {
+            assert!(unsafe { GetAsyncKeyState(i32::from(key)) } >= 0, "{key:#x} is stuck after {all}");
+        }
+        OPENED.load(SeqCst)
+    }
+
+    #[test]
+    #[ignore = "really presses keys"]
+    fn only_the_windows_key_with_v_opens_it() {
+        popup::careful::harden();
+        // Windows' own list has these keys, so Clips has to listen.
+        let mine = unsafe { RegisterHotKey(ptr::null_mut(), 9, MOD_WIN, V.into()) };
+        for first in [true, false] {
+            // With the other listener there before Clips, and after it, as after a restart.
+            let before = first.then(listen);
+            assert!(clips::keys::set(true, || _ = OPENED.fetch_add(1, SeqCst)));
+            let after = (!first).then(listen);
+            thread::sleep(Duration::from_millis(100));
+            let count = |all: &[AtomicU32]| all.iter().map(|one| one.swap(0, SeqCst)).collect::<Vec<_>>();
+            count(&SEEN);
+            MENU.store(0, SeqCst);
+            // The Windows key alone, and then typing to search. It and the letters get to everyone.
+            assert_eq!(keys("+win -win"), 0, "the Windows key alone, theirs first: {first}");
+            assert_eq!(keys("+win -win +a -a +v -v"), 0);
+            assert_eq!((count(&SEEN), MENU.swap(0, SeqCst)), (vec![2, 4, 2], 2));
+            for other in ["+win +a -a -win", "+win +nobody -nobody -win", "+shift +win +nobody -nobody -win -shift", "+ctrl +v -v -ctrl", "+v +win -win -v", "+v +win -v -win"] {
+                assert_eq!(keys(other), 0, "{other}");
+            }
+            // From here on Clips is asked first again, whoever came last, as it has heard the other one.
+            MENU.store(0, SeqCst);
+            LIST.store(0, SeqCst);
+            count(&SEEN);
+            for right in ["+win +v -v -win", "+win +v -win -v", "+win +v +v +v -win -v"] {
+                assert_eq!(keys(right), 1, "{right}, theirs first: {first}");
+                // The other one saw the Windows key both times and never the V, and that it wasn't pressed alone.
+                assert_eq!((count(&SEEN), MENU.swap(0, SeqCst), LIST.load(SeqCst)), (vec![0, 2, 0], 0, 0), "{right}");
+            }
+            assert_eq!(keys("+win +v -v +v -v -win"), 2);
+            // Straight after it the Windows key is itself again.
+            assert_eq!(keys("+win -win"), 0);
+            // With another key held it's another shortcut, which the others get.
+            for other in ["+ctrl +win +v -v -win -ctrl", "+win +shift +v -v -shift -win"] {
+                assert_eq!(keys(other), 0, "{other}");
+            }
+            assert!(clips::keys::set(false, || {}));
+            assert_eq!(keys("+win +v -v -win"), 0, "switched off");
+            before.into_iter().for_each(|end| end());
+            after.into_iter().for_each(|end| end());
+        }
+        if mine != 0 {
+            unsafe { UnregisterHotKey(ptr::null_mut(), 9) };
+        }
     }
 }

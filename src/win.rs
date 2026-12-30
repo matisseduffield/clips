@@ -74,7 +74,8 @@ impl Guard for Dpapi {
 
 // ------------------------------------------------------------ the clipboard
 
-const NAMED: [(&str, Format); 5] = [
+const NAMED: [(&str, Format); 6] = [
+    ("HTML Format", Format::Html),
     ("PNG", Format::Png),
     ("ExcludeClipboardContentFromMonitorProcessing", Format::NoMonitor),
     ("Clipboard Viewer Ignore", Format::NoViewer),

@@ -9,7 +9,7 @@ use std::{
     ptr,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -66,7 +66,7 @@ pub enum Event {
     Middle,
     /// Windows was locked, went to sleep, or was handed to someone else.
     Locked,
-    /// It's back from that.
+    /// It's back from that, or another bar may have come: whoever listens to keys should ask for them again.
     Back,
     /// What `wake_in` asked for.
     Due,
@@ -102,12 +102,14 @@ const SETTLING: u64 = 500;
 /// Closing never takes longer than this, whatever the drawing does.
 const LONGEST: isize = 400;
 
-/// Where the popup belongs: x of its icon, and the y its nearest edge keeps.
+/// Where the popup belongs: the middle of its icon, and the y its nearest edge keeps.
 static ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// Where it opens this time, if that isn't over the icon.
-static SPOT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-/// Keys open it where the mouse is.
-static AT_MOUSE: AtomicBool = AtomicBool::new(false);
+static SPOT: Mutex<Option<Spot>> = Mutex::new(None);
+/// Where keys open it.
+static PLACE: Mutex<Place> = Mutex::new(Place::Icon);
+/// How high the popup would like to be, without its shadow and before scaling.
+static WISH: AtomicU32 = AtomicU32::new(400);
 /// What was in front when keys opened it.
 static BEFORE: Mutex<Option<Front>> = Mutex::new(None);
 static HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
@@ -183,6 +185,44 @@ pub fn open_page(address: &str) {
 
 // ------------------------------------------------------------ the window
 
+/// Where the popup opens when it's opened by keys.
+#[derive(Clone, Copy)]
+pub enum Place {
+    /// Over its icon, as with a click.
+    Icon,
+    Mouse,
+    /// At the line that's being typed on in the window in front, which this finds. Over the icon if nobody is typing.
+    Text(fn(isize) -> Option<Line>),
+}
+
+/// A line of text on the screen: where its cursor is, and what mustn't be covered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    pub x: i32,
+    pub top: i32,
+    pub bottom: i32,
+}
+
+/// Away from the icon: at the mouse, or at a line of text. There it's known whether it hangs down from that or stands on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spot {
+    x: i32,
+    y: i32,
+    hangs: Option<bool>,
+}
+
+/// From the popup's side to its words, which go right over what's being typed.
+const WORDS: f32 = 18.0;
+
+/// Over the line, as what's typed next goes under it, or under it if there's too little room for the popup there and more below.
+fn at_line(line: Line, screen: &Screen, wish: f32) -> Spot {
+    let Screen { work, gap, .. } = *screen;
+    let (over, under) = (line.top - gap, line.bottom + gap);
+    let room = |hangs, edge| screen.free(&Aim { x: line.x, middle: false, edge, hangs });
+    let hangs = room(false, over) < (wish * gap as f32 / taskbar::GAP) as i32 && room(true, under) > room(false, over);
+    Spot { x: line.x.clamp(work.left, work.right - 1), y: if hangs { under } else { over }, hangs: Some(hangs) }
+}
+
 /// The monitor the popup is on, or goes to. If nothing is known, the main one: that's where the bar is.
 fn here() -> Screen {
     let (x, y) = spot().unwrap_or((0, 0));
@@ -191,7 +231,14 @@ fn here() -> Screen {
 
 /// On this screen, this time.
 fn aim(screen: &Screen) -> Aim {
-    screen.aim(*SPOT.lock().unwrap(), anchor())
+    aimed(screen, *SPOT.lock().unwrap(), anchor())
+}
+
+fn aimed(screen: &Screen, spot: Option<Spot>, icon: Option<(i32, i32)>) -> Aim {
+    match spot {
+        Some(Spot { x, y, hangs: Some(hangs) }) => Aim { x: x - (WORDS * screen.gap as f32 / taskbar::GAP).round() as i32, middle: false, edge: y, hangs },
+        other => screen.aim(other.map(|spot| (spot.x, spot.y)), icon),
+    }
 }
 
 /// The window library leaves the top row of dots to Windows, which draws a white line there. This way all of it is ours. Nor may
@@ -215,7 +262,7 @@ unsafe extern "system" fn all_of_it(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     }
 }
 
-/// What the popup comes out of: the bar under it, one over it, or this dot of its own window, where the mouse is.
+/// What the popup comes out of: the bar under it, one over it, or this dot of its own window, where the mouse or the text cursor is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Origin {
     Below,
@@ -318,7 +365,7 @@ impl Window {
     pub fn origin(self) -> Origin {
         let mut now: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetWindowRect(self.hwnd(), &mut now) };
-        if let Some((x, y)) = *SPOT.lock().unwrap() {
+        if let Some(Spot { x, y, .. }) = *SPOT.lock().unwrap() {
             return Origin::At(x - now.left, y - now.top);
         }
         if aim(&here()).hangs { Origin::Above } else { Origin::Below }
@@ -550,12 +597,17 @@ pub fn set_anchor(at: Option<(i32, i32)>) {
 
 /// Where it is or was open.
 fn spot() -> Option<(i32, i32)> {
-    SPOT.lock().unwrap().or_else(anchor)
+    SPOT.lock().unwrap().map(|spot| (spot.x, spot.y)).or_else(anchor)
 }
 
-/// Whether keys open it at the mouse or over the icon.
-pub fn open_at_mouse(on: bool) {
-    AT_MOUSE.store(on, Relaxed);
+/// Where keys open it from now on.
+pub fn open_by_keys_at(place: Place) {
+    *PLACE.lock().unwrap() = place;
+}
+
+/// How high the popup would like to be the next time, so that it opens where there's room for it.
+pub fn wish(high: f32) {
+    WISH.store(high as u32, Relaxed);
 }
 
 /// Opens the popup, or closes it if it's open. For whoever hears the keys: it only leaves a message, and never waits.
@@ -834,7 +886,8 @@ fn clicked(shell: &Shell, menu: bool) {
         }
         let mut at = POINT { x: 0, y: 0 };
         if GetCursorPos(&mut at) != 0 {
-            set_anchor(Some(Screen::at(at.x, at.y, ROOM).icon_at(at.x, at.y)));
+            let (x, y) = taskbar::middle(tray_window(), 1, (at.x, at.y));
+            set_anchor(Some(Screen::at(x, y, ROOM).icon_at(x, y)));
         }
     }
     open(shell, menu);
@@ -876,9 +929,17 @@ fn keyed(shell: &Shell) {
         window.gather();
     }
     MENU.store(false, Relaxed);
-    let mut at = POINT { x: 0, y: 0 };
-    let there = AT_MOUSE.load(Relaxed) && unsafe { GetCursorPos(&mut at) } != 0;
-    *SPOT.lock().unwrap() = there.then_some((at.x, at.y));
+    let place = *PLACE.lock().unwrap();
+    let there = match place {
+        Place::Icon => None,
+        Place::Mouse => {
+            let mut at = POINT { x: 0, y: 0 };
+            (unsafe { GetCursorPos(&mut at) } != 0).then_some(Spot { x: at.x, y: at.y, hangs: None })
+        }
+        // Before the popup has the keyboard: then nobody else is typing any more.
+        Place::Text(find) => before().and_then(|front| find(front.window)).map(|line| at_line(line, &Screen::at(line.x, (line.top + line.bottom) / 2, ROOM), WISH.load(Relaxed) as f32)),
+    };
+    *SPOT.lock().unwrap() = there;
     let again = still_there();
     watch();
     (shell.tell)(Event::Keyed { again });
@@ -1194,6 +1255,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             return 1;
         }
         WM_TIMER | ICON => {
+            if message == WM_TIMER {
+                // Another bar that has come by now listens to keys as well, and whoever asked last gets them first.
+                (shell.tell)(Event::Back);
+            }
             hear_locking(hwnd);
             settle(hwnd);
         }
@@ -1789,10 +1854,10 @@ mod tests {
         for click in [(1682, 1411), (1682, 1437), (1682, 1384), (1700, 1290), (1682, 300), (1682, 5)] {
             let kept = screen.icon_at(click.0, click.1);
             let (left, _, _, bottom) = seen(&screen, None, Some(kept));
-            assert_eq!((left, bottom), (click.0 - 24, 1382), "clicked at {click:?}");
+            assert_eq!((left, bottom), (click.0 - 152, 1382), "clicked at {click:?}");
         }
         // And what an earlier version has written down is put right.
-        assert_eq!(seen(&screen, None, Some((1658, 324))), (1658, 1128, 1962, 1382));
+        assert_eq!(seen(&screen, None, Some((1658, 324))), (1506, 1128, 1810, 1382));
         assert_eq!(screen.free(&screen.aim(None, Some((1658, 324)))), 1382 - 2 * 8, "all of the screen but a gap at both ends");
     }
 
@@ -1844,6 +1909,8 @@ mod tests {
     /// The settings have no button for it, but a taskbar can still minimise them, and Windows + V then opens the history.
     #[test]
     fn the_popup_comes_back_after_the_settings_were_closed_while_minimised() {
+        // It comes to the front, which other tests look at.
+        let _one = ONE.lock().unwrap();
         // So small that `taskbar::is_open` takes no notice of it.
         let hwnd = unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), ptr::null(), WS_POPUP, 40, 40, 90, 60, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null()) };
         if hwnd.is_null() {
@@ -2023,7 +2090,8 @@ mod tests {
     #[ignore = "only for the next one"]
     fn another_program() {
         let window = made_elsewhere("another program");
-        unsafe { SetWindowPos(window.hwnd(), ptr::null_mut(), 10, 10, 50, 50, SWP_SHOWWINDOW) };
+        // To the front once and not twice: the next test goes on as soon as it's there.
+        unsafe { SetWindowPos(window.hwnd(), ptr::null_mut(), 10, 10, 50, 50, SWP_SHOWWINDOW | SWP_NOACTIVATE) };
         window.front();
         let _ = std::io::stdin().read_line(&mut String::new());
     }
@@ -2051,7 +2119,8 @@ mod tests {
         assert!(soon(|| in_front() == other.id()));
         unsafe { SetWindowPos(popup.hwnd(), ptr::null_mut(), 10, 10, 50, 50, SWP_SHOWWINDOW) };
         popup.front();
-        assert!(soon(|| in_front() == std::process::id()));
+        // The popup itself, not just any window of this program.
+        assert!(soon(|| unsafe { GetForegroundWindow() } == popup.hwnd()));
         clicked(&Shell { window: popup, tell: Box::new(|_| {}), taskbar_created: 0 }, false);
         let back = soon(|| in_front() == other.id());
         popup.gone();
@@ -2165,5 +2234,41 @@ mod tests {
             PostMessageW(tray_window(), OPEN, 0, 0);
             assert!(go_on(&heard, Event::Shown, 4000));
         }
+    }
+
+    /// The popup, without its shadow, of a line on this screen: left, top, right, bottom.
+    fn at(screen: &Screen, line: Line, (wide, high): (i32, i32)) -> [i32; 4] {
+        let aim = aimed(screen, Some(at_line(line, screen, high as f32 * taskbar::GAP / screen.gap as f32)), Some((1700, 1400)));
+        let high = high.min(screen.free(&aim));
+        let (x, y) = screen.put(&aim, (wide + 2 * screen.room, high + 2 * screen.room));
+        let (left, top) = (x + screen.room, y + screen.room);
+        [left, top, left + wide, top + high]
+    }
+
+    #[test]
+    fn at_a_line_it_covers_neither_that_nor_the_bar() {
+        // 100% and 150%, with a bar below, and a screen to the left of the main one.
+        for (scale, start, wide, high) in [(2, 0, 2560, 1440), (3, 0, 2560, 1440), (2, -1920, 1920, 1080)] {
+            let whole = RECT { left: start, top: 0, right: start + wide, bottom: high };
+            let screen = Screen { work: RECT { bottom: high - 48, ..whole }, whole, gap: 4 * scale, room: 14 * scale, own: true };
+            let size = (152 * scale, 200 * scale);
+            for x in (start..start + wide).step_by(37) {
+                for top in (0..high - 70).step_by(13) {
+                    let line = Line { x, top, bottom: top + 20 };
+                    let [left, up, right, down] = at(&screen, line, size);
+                    assert!(left >= start && right <= start + wide && up >= 0 && down <= high - 48, "{line:?}: {:?}", [left, up, right, down]);
+                    assert!(down == top - screen.gap || up == line.bottom + screen.gap, "{line:?}: {:?}", [left, up, right, down]);
+                    // Over it whenever it fits there, and there it's never cut down.
+                    let fits = top - 2 * screen.gap >= size.1;
+                    assert_eq!(down < top, fits || top - screen.gap > high - 48 - line.bottom - screen.gap, "{line:?}");
+                    assert!(!fits || down - up == size.1);
+                }
+            }
+        }
+        // Its words begin right over the cursor.
+        let screen = Screen { work: RECT { left: 0, top: 0, right: 2560, bottom: 1392 }, whole: RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, gap: 8, room: 28, own: true };
+        assert_eq!(at(&screen, Line { x: 900, top: 1000, bottom: 1030 }, (304, 400)), [882, 592, 1186, 992]);
+        // Without a line it's over its icon, as before.
+        assert_eq!(aimed(&screen, None, Some((1700, 1384))), screen.aim(None, Some((1700, 1384))));
     }
 }

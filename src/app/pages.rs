@@ -10,6 +10,7 @@ impl App {
         2.0 * MARGIN
             + match page {
                 Page::Menu => (5.0 + f32::from(u8::from(notice::offer(&self.updates).is_some()))) * OPTION,
+                Page::Copy => self.opened.as_ref().map_or(0.0, opened::Opened::high) - 2.0 * MARGIN,
                 Page::News => notice::PAGE - 2.0 * MARGIN,
                 _ => HEADER + 24.0 + OPTION + MARGIN + BAR,
             }
