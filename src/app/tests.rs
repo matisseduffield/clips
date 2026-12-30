@@ -55,6 +55,18 @@ pub struct Screen {
     most: Vec2,
 }
 
+/// A clock on the wall that's the same everywhere.
+pub fn at_utc(at: u64) -> clips::win::Local {
+    let days = at / 86_400 + 719_468;
+    let (era, of) = (days / 146_097, days % 146_097);
+    let year = (of - of / 1460 + of / 36_524 - of / 146_096) / 365;
+    let day = of - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let (month_, day) = (if month < 10 { month + 3 } else { month - 9 }, day - (153 * month + 2) / 5 + 1);
+    let year = year + era * 400 + u64::from(month_ <= 2);
+    clips::win::Local { year: year as u16, month: month_ as u16, day: day as u16, time: format!("{:02}:{:02}", at / 3600 % 24, at / 60 % 60) }
+}
+
 impl Screen {
     pub fn empty(scale: f32) -> Self {
         Self::start(scale, |_| {})
@@ -114,6 +126,7 @@ impl Screen {
             PASTED.fetch_add(1, Relaxed);
         };
         app.clock = || NOW;
+        app.local = at_utc;
         let mut screen = Self { ctx, app, tell, board, done, folder, time: 0.0, texts: Vec::new(), ink: Rect::NOTHING, thin: Vec::new(), delay: Duration::MAX, paper: Paper::default(), focused: true, most: Vec2::INFINITY };
         screen.frame(Vec::new());
         screen.open(false);
@@ -1539,7 +1552,7 @@ fn the_gear_opens_the_settings() {
     let mut s = Screen::full(1.0);
     s.click(pos2(s.size().x - ROOM - 26.0, ROOM + 24.0));
     s.wait(0.5);
-    assert!(s.app.settings.is_some_and(|settings| settings.section == Section::General));
+    assert!(s.app.settings.is_some_and(|settings| settings.section == Section::Copies));
 }
 
 /// Every page of the settings, and every question.
@@ -1547,7 +1560,7 @@ pub fn all_settings(mut each: impl FnMut(&mut Screen, &str), scale: f32) {
     for advanced in [false, true] {
         let mut s = Screen::full(scale);
         s.app.prefs.advanced = advanced;
-        for section in [Section::General, Section::History, Section::Privacy, Section::About] {
+        for section in [Section::Copies, Section::General, Section::History, Section::Privacy, Section::About] {
             s.settings(section);
             each(&mut s, &format!("{section:?}{}", if advanced { ", advanced" } else { "" }));
         }
@@ -1603,7 +1616,8 @@ fn the_settings_stay_inside_and_never_cross() {
                 // A question lies over what's behind it.
                 assert!(asked || s.texts[i + 1..].iter().all(|(_, other)| !other.shrink(1.0).intersects(*rect)), "{text} runs into something in {name}");
             }
-            let still = Duration::from_secs(if s.app.prefs.paused { 1 } else { 3600 });
+            // A search box has a cursor that blinks.
+            let still = if s.app.settings.unwrap().section == Section::Copies { Duration::from_millis(200) } else { Duration::from_secs(if s.app.prefs.paused { 1 } else { 3600 }) };
             assert!(s.delay >= still, "{name} wants another frame in {:?}", s.delay);
         },
         1.0,
@@ -2456,4 +2470,335 @@ fn letters_typed_before_it_is_drawn_are_not_lost() {
         s.wait(0.5);
         assert_eq!((s.app.search.as_str(), s.app.shown.len()), ("lighthouse", 3), "opened by keys {keyed}");
     }
+}
+
+// ------------------------------------------------------------ the table of everything
+
+fn table(scale: f32) -> Screen {
+    let mut s = Screen::empty(scale);
+    s.app.keep(|keeper| demo::fill_more_at(keeper, NOW));
+    s.settings(Section::Copies);
+    s
+}
+
+/// The first words of every line, from the top.
+fn lines(s: &Screen) -> Vec<String> {
+    s.app.table.ids().iter().map(|id| s.app.keep(|keeper| keeper.get(id).map(|clip| clip.line().0)).unwrap().unwrap()).collect()
+}
+
+/// The last one with exactly these words.
+fn last(s: &Screen, words: &str) -> Pos2 {
+    s.texts.iter().rfind(|(text, _)| text == words).unwrap_or_else(|| panic!("no {words:?} in {:?}", s.words())).1.center()
+}
+
+fn dropped(s: &mut Screen, at: Pos2) {
+    s.click(at);
+    s.wait(0.5);
+}
+
+/// The pin and the bin of the one that's open, by its blue button.
+fn beside_copy(s: &Screen, nth: f32) -> Pos2 {
+    pos2(668.0 + 24.0 + 112.0 - 42.0 * (1.0 - nth), last(s, "Copy").y)
+}
+
+#[test]
+fn the_table_has_everything_and_sorts_it() {
+    let mut s = table(1.0);
+    let all = s.app.table.ids();
+    assert_eq!(all, s.clips().iter().map(|clip| clip.id.clone()).collect::<Vec<_>>(), "the newest first");
+    assert_eq!(lines(&s)[..2], [FIRST_LINE.to_owned() + " at 10", "example.com".into()]);
+    for (words, there) in [("29 copies", true), ("Today", true), ("07:59", true), ("Yesterday", true), ("13 Jan", true), ("Mail", true)] {
+        assert_eq!(s.has(words), there, "{words}: {:?}", s.words());
+    }
+    s.press("Copied");
+    assert_eq!(s.app.table.ids(), all.iter().rev().cloned().collect::<Vec<_>>(), "once more turns it round");
+    s.press("Copied");
+    assert_eq!(s.app.table.ids(), all);
+    s.press("Copy");
+    let words: Vec<String> = lines(&s).into_iter().filter(|words| !words.starts_with("Image") && !words.starts_with("Picture")).collect();
+    assert!(words.is_sorted_by_key(|words| words.to_lowercase()) && words.len() == 23, "{words:?}");
+    s.press("Kind");
+    assert!(lines(&s)[0].starts_with('#'), "colours come first");
+    s.press("From");
+    let from: Vec<String> = s.app.table.ids().iter().map(|id| s.clips().iter().find(|clip| clip.id == *id).unwrap().source.name.clone()).collect();
+    assert!(from.is_sorted(), "{from:?}");
+}
+
+#[test]
+fn the_tabs_of_the_table_count_what_is_found() {
+    let mut s = table(1.0);
+    for (name, many) in [("Text", 13), ("Links", 6), ("Images", 6), ("Files", 4), ("Pinned", 1), ("All", 29)] {
+        s.press(name);
+        assert_eq!(s.app.table.ids().len(), many, "{name}");
+        assert!(s.has(&many.to_string()) && s.has(&if many == 1 { "1 copy".into() } else { format!("{many} copies") }), "{name}: {:?}", s.words());
+    }
+    s.write("boat");
+    assert_eq!(lines(&s), ["Hi Alex,"], "it's further down in that text");
+    s.press("Links");
+    assert!(s.app.table.ids().is_empty() && s.has("Nothing found"));
+    s.press("Clear search");
+    assert_eq!(s.app.table.ids().len(), 6);
+    s.press("All");
+    assert_eq!(s.app.table.ids().len(), 29);
+}
+
+#[test]
+fn a_line_of_the_table_opens_and_what_is_in_it_works() {
+    let mut s = table(1.0);
+    let before = s.clips();
+    s.press("Milk");
+    for words in ["Words", "Letters", "33", "Kept until", "14 Feb"] {
+        assert!(s.has(words), "{words}: {:?}", s.words());
+    }
+    assert_eq!(s.words().iter().filter(|words| words.starts_with("Milk")).count(), 2, "on its line, and all of it below");
+    // It's put back as it was, and the window stays for the next one.
+    s.click(last(&s, "Copy"));
+    assert_eq!(s.put(), "Milk, eggs, sourdough, two lemons");
+    s.wait(0.3);
+    assert!(s.has("Copied") && s.app.settings.is_some() && s.clips() == before);
+    s.wait(1.6);
+    assert_eq!(s.words().iter().filter(|words| **words == "Copied").count(), 1, "it stays green");
+    let id = s.app.table.open.clone().unwrap();
+    let place = beside_copy(&s, 0.0);
+    dropped(&mut s, place);
+    assert!(s.clips().iter().find(|clip| clip.id == id).unwrap().pinned && s.has("Always"));
+    dropped(&mut s, place);
+    assert!(!s.clips().iter().find(|clip| clip.id == id).unwrap().pinned && s.has("14 Feb"));
+    let place = beside_copy(&s, 1.0);
+    dropped(&mut s, place);
+    assert!(s.clips().iter().all(|clip| clip.id != id) && s.app.table.open.is_none() && s.app.table.ids().len() == 28);
+    // Another line closes the one before.
+    s.press("maps.example.com");
+    let first = s.app.table.open.clone();
+    s.press("Let’s");
+    assert!(s.app.table.open.is_some() && s.app.table.open != first && !s.has("Open in browser"));
+    s.press("Let’s");
+    assert!(s.app.table.open.is_none() && !s.has("Kept until"));
+}
+
+/// The list gets shorter while it's drawn.
+#[test]
+fn the_bin_works_with_the_end_of_the_table_in_sight() {
+    for tab in ["Files", "Links", "Images"] {
+        let mut s = table(1.0);
+        s.press(tab);
+        s.wait(0.5);
+        // From the top, so there are lines below it, and every second time the last one.
+        for turn in 0.. {
+            let ids = s.app.table.ids();
+            let many = ids.len();
+            let Some(id) = (if turn % 2 == 0 { ids.first() } else { ids.last() }).cloned() else { break };
+            s.key(if turn % 2 == 0 { Key::Home } else { Key::End });
+            s.key(Key::Enter);
+            s.wait(0.6);
+            assert_eq!(s.app.table.open.as_ref(), Some(&id), "{tab}");
+            let place = beside_copy(&s, 1.0);
+            dropped(&mut s, place);
+            assert_eq!(s.app.table.ids().len(), many - 1, "{tab}");
+            assert!(s.clips().iter().all(|clip| clip.id != id), "{tab}");
+        }
+        assert!(s.app.settings.is_some() && !s.clips().is_empty(), "{tab}");
+    }
+    // The only one that's pinned goes from there when it no longer is.
+    let mut s = table(1.0);
+    s.press("Pinned");
+    s.wait(0.5);
+    let id = s.app.table.ids()[0].clone();
+    s.key(Key::Home);
+    s.key(Key::Enter);
+    s.wait(0.6);
+    let place = beside_copy(&s, 0.0);
+    dropped(&mut s, place);
+    assert!(s.app.table.ids().is_empty() && s.clips().iter().any(|clip| clip.id == id && !clip.pinned));
+}
+
+#[test]
+fn a_link_in_the_table_opens_in_the_browser() {
+    static WENT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let mut s = table(1.0);
+    s.app.browse = |address| *WENT.lock().unwrap() = address.to_owned();
+    s.press("example.com/tickets");
+    s.press("Open in browser");
+    assert_eq!(*WENT.lock().unwrap(), "https://example.com/tickets/spring-concert");
+    s.press("Text");
+    s.press("rgb(");
+    for words in ["139, 123, 255", "247°, 100%, 74%"] {
+        assert!(s.has(words), "{words}: {:?}", s.words());
+    }
+    s.press("Images");
+    s.press("Picture");
+    for _ in 0..500 {
+        s.wait(0.05);
+        if s.app.table.is_sharp() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(s.app.table.is_sharp() && s.has("1920 × 1080"));
+}
+
+#[test]
+fn the_table_goes_by_the_keys_too() {
+    let mut s = table(1.0);
+    let ids = s.app.table.ids();
+    s.key(Key::ArrowDown);
+    s.key(Key::ArrowDown);
+    s.key(Key::ArrowDown);
+    s.key(Key::ArrowUp);
+    assert_eq!(s.app.table.lit(), Some(ids[1].as_str()));
+    s.key(Key::Enter);
+    assert_eq!(s.app.table.open.as_ref(), Some(&ids[1]));
+    s.frame(vec![E::Copy]);
+    assert_eq!(s.put(), "https://example.com/tickets/spring-concert");
+    s.key(Key::Delete);
+    assert_eq!((s.app.table.ids().len(), s.app.table.lit()), (28, Some(ids[2].as_str())), "it goes on from there");
+    s.key(Key::End);
+    assert!(s.app.table.lit() == Some(ids[28].as_str()) && s.has("Wi-Fi"), "the end isn't seen: {:?}", s.words());
+    s.key(Key::Home);
+    assert!(s.app.table.lit() == Some(ids[0].as_str()) && s.has("Let’s"));
+    // Letters are for the search, and then the first one is meant.
+    s.write("boat");
+    s.key(Key::Enter);
+    assert_eq!(s.app.table.open.as_ref(), Some(&s.app.table.ids()[0]));
+    s.key(Key::Delete);
+    assert_eq!(s.clips().len(), 28, "with letters typed that's for them");
+    // One thing at a time, and the window last.
+    s.key(Key::Escape);
+    assert!(s.app.table.typed.is_empty() && s.app.table.open.is_some() && s.app.table.ids().len() == 28);
+    s.key(Key::Escape);
+    assert!(s.app.table.open.is_none() && s.app.settings.is_some());
+    s.key(Key::Escape);
+    assert!(s.away() && s.app.settings.is_none() && s.app.table.is_empty());
+}
+
+#[test]
+fn a_long_text_in_the_table_scrolls_by_itself_first() {
+    let mut s = table(1.0);
+    s.write("boat");
+    s.key(Key::Enter);
+    assert!(s.has("482"), "{:?}", s.words());
+    s.key(Key::Escape);
+    assert!(s.app.table.ids().len() == 29 && s.app.scroll > 0.0 && last(&s, "Copy").y < 520.0, "it's still in view among all of them");
+    s.point(pos2(400.0, 400.0));
+    let scroll = s.app.scroll;
+    s.wheel(-1.0);
+    s.wait(0.3);
+    assert_eq!(s.app.scroll, scroll, "the list moved, and not the text");
+    for _ in 0..8 {
+        s.wheel(-1.0);
+    }
+    s.wait(0.3);
+    assert!(s.app.scroll > scroll, "at its end the list goes on");
+}
+
+#[test]
+fn the_bar_of_the_table_can_be_dragged() {
+    let mut s = table(1.0);
+    let at = |y: f32| pos2(831.0, y);
+    s.point(at(150.0));
+    s.frame(vec![E::PointerButton { pos: at(150.0), button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+    s.frame(vec![E::PointerMoved(at(300.0))]);
+    s.frame(vec![E::PointerMoved(at(560.0))]);
+    s.frame(vec![E::PointerButton { pos: at(560.0), button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+    s.wait(0.5);
+    assert!(s.has("Wi-Fi") && s.app.table.open.is_none(), "{:?}", s.words());
+}
+
+#[test]
+fn what_is_copied_meanwhile_is_in_the_table() {
+    let mut s = table(1.0);
+    s.press("Milk");
+    s.app.keep(|keeper| keeper.add(New::Text("Brand new".into()), demo::source("Notes"), NOW)).unwrap().unwrap();
+    s.wait(0.2);
+    assert!(s.has("Brand new") && s.has("30 copies") && s.has("Kept until"));
+    // The one that's open can go without anyone pressing anything.
+    let id = s.app.table.open.clone().unwrap();
+    s.app.keep(|keeper| keeper.delete(&id, NOW)).unwrap().unwrap();
+    s.wait(0.5);
+    assert!(s.app.table.open.is_none() && !s.has("Kept until") && s.has("29 copies"));
+}
+
+#[test]
+fn nothing_of_the_table_is_left_once_it_is_away() {
+    for way in 0..3 {
+        let mut s = table(1.0);
+        s.write("example");
+        s.press("example.com");
+        assert!(!s.app.table.is_empty());
+        match way {
+            0 => s.press("General"),
+            1 => s.tell.send(Event::Locked).unwrap(),
+            _ => s.app.close(),
+        }
+        s.wait(0.5);
+        assert!(s.app.table.is_empty() && s.app.textures.is_empty(), "way {way}");
+    }
+}
+
+#[test]
+fn an_empty_table_offers_something() {
+    let mut s = Screen::empty(1.0);
+    s.settings(Section::Copies);
+    assert!(s.has("Nothing copied yet"));
+    s.press("Images");
+    s.press("Show all");
+    s.press("Add an example");
+    assert_eq!(lines(&s), ["Click me to copy me"]);
+}
+
+#[test]
+fn the_gear_keeps_the_kind_that_was_shown() {
+    let mut s = Screen::full(1.0);
+    s.press("Links");
+    s.click(pos2(s.size().x - ROOM - 26.0, ROOM + 24.0));
+    s.wait(0.5);
+    assert!(s.has("Copies") && s.app.table.ids().len() == 3, "{:?}", s.words());
+}
+
+/// Every line is open once, in every order there is.
+#[test]
+fn the_table_stays_inside_and_never_crosses() {
+    for (scale, most) in [(1.0, vec2(860.0, 580.0)), (1.5, vec2(860.0, 492.0))] {
+        let mut s = table(scale);
+        s.most = most;
+        s.app.keep(|keeper| {
+            keeper.add(New::Text("W".repeat(900)), demo::source("A program with a name that goes on and on and on"), NOW).unwrap();
+            keeper.add(New::Text(format!("https://{}.example/{}", "w".repeat(60), "x".repeat(300))), demo::source("Notes"), NOW).unwrap();
+            let id = keeper.add(New::Text("\n\n\t  多行 العربية\r\nsecond".into()), demo::source("Notes"), NOW).unwrap();
+            keeper.pin(&id, true, NOW).unwrap();
+        });
+        s.wait(0.3);
+        let window = Rect::from_min_size(Pos2::ZERO, most);
+        let many = s.app.table.ids().len();
+        for nth in 0..many {
+            s.key(Key::ArrowDown);
+            s.key(Key::Enter);
+            assert_eq!(s.app.table.open.as_deref(), s.app.table.lit(), "line {nth}");
+            assert!(s.has("Kept") && window.contains_rect(s.ink), "line {nth}: {:?}", s.words());
+            // All of it is seen.
+            assert!(last(&s, "Copy").y + 17.0 < most.y - 60.0, "line {nth} is cut off");
+            for (i, (text, rect)) in s.texts.iter().enumerate() {
+                assert!(window.shrink(14.0).contains_rect(*rect), "{text} sticks out: {rect:?}");
+                assert!(s.texts[i + 1..].iter().all(|(_, other)| !other.shrink(1.0).intersects(*rect)), "{text} runs into something, line {nth}");
+            }
+        }
+    }
+}
+
+/// The most it can hold.
+#[test]
+fn two_thousand_copies_in_the_table_are_quick() {
+    let mut s = Screen::empty(1.0);
+    s.app.prefs.count = 2000;
+    s.app.use_prefs();
+    s.app.keep(|keeper| (0..2000).for_each(|at| drop(keeper.add(New::Text(format!("Line {at} of many, with a few more words")), demo::source("Notes"), NOW).unwrap())));
+    s.settings(Section::Copies);
+    assert_eq!(s.app.table.ids().len(), 2000);
+    s.key(Key::End);
+    assert!(s.has("Line 0 of"));
+    let since = Instant::now();
+    s.wait(1.0);
+    let spent = since.elapsed();
+    println!("sixty frames in {spent:?}");
+    assert!(spent < Duration::from_secs(1));
 }

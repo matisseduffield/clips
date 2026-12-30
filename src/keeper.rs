@@ -280,7 +280,7 @@ impl Keeper {
         for clip in &self.contents.clips {
             let kind = [Filter::Text, Filter::Links, Filter::Images, Filter::Files].iter().position(|kind| kind.fits(&clip.body)).unwrap_or(0);
             sums.0[kind] += 1;
-            sums.1 += clip.body.weight() as u64 + clip.styled + if let Body::Picture { bytes, .. } = clip.body { bytes } else { 0 };
+            sums.1 += clip.bytes();
         }
         sums
     }

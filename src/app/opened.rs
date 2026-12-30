@@ -46,17 +46,39 @@ impl Opened {
     }
 
     fn job(&self) -> egui::text::LayoutJob {
-        let mut job = egui::text::LayoutJob::default();
-        let line = |ink| egui::TextFormat { line_height: Some(20.0), ..egui::TextFormat::simple(medium(14.0), ink) };
-        for (words, grey) in &self.words.parts {
-            job.append(words, 0.0, line(if *grey { QUIET } else { TEXT }));
-        }
-        if !self.words.all {
-            job.append("\n\nOnly the start is shown", 0.0, line(QUIET));
-        }
-        job.wrap.max_width = CARD_WIDE - 2.0 * PAD;
-        job
+        words_job(&self.words, CARD_WIDE - 2.0 * PAD)
     }
+}
+
+/// All of a copy's words, this wide.
+pub(super) fn words_job(whole: &clips::clip::Whole, wide: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let line = |ink| egui::TextFormat { line_height: Some(20.0), ..egui::TextFormat::simple(medium(14.0), ink) };
+    for (words, grey) in &whole.parts {
+        job.append(words, 0.0, line(if *grey { QUIET } else { TEXT }));
+    }
+    if !whole.all {
+        job.append("\n\nOnly the start is shown", 0.0, line(QUIET));
+    }
+    job.wrap.max_width = wide;
+    job
+}
+
+/// All of a picture on its card, and never bigger than it is.
+pub(super) fn whole_picture(painter: &egui::Painter, card: Rect, radius: u8, texture: Option<&TextureHandle>, real: Vec2) {
+    let Some(texture) = texture else {
+        return write_mid(painter, card.center(), "Can’t be read", medium(13.0), card.width() - 2.0 * PAD, QUIET);
+    };
+    let size = real * (card.width() / real.x).min(card.height() / real.y).min(1.0);
+    let fills = card.size() - size;
+    let place = Rect::from_center_size(card.center(), size);
+    // The small one from the list has only the middle of the picture, so it's shown the same way until the sharp one is there.
+    let part = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    let have = texture.resolution_vec2();
+    let same = (have.x / have.y - real.x / real.y).abs() < 0.05 * real.x / real.y;
+    let place = if same { place } else { Rect::from_center_size(place.center(), have * (place.width() / have.x).min(place.height() / have.y)) };
+    let corners = CornerRadius::same(if fills.x < 1.0 && fills.y < 1.0 && same { radius } else { 3 });
+    painter.add(egui::epaint::RectShape::filled(place, corners, Color32::WHITE).with_texture(texture.id(), part));
 }
 
 impl App {
@@ -84,7 +106,7 @@ impl App {
         let most = MOST.min(self.tall - HEAD - BUTTON - 2.0 * EDGE).max(2.0 * OPTION);
         if let Some(real) = opened.picture {
             opened.card = (real.y * (CARD_WIDE / real.x).min(1.0)).clamp(96.0, most.max(96.0)).round();
-            opened.sharp = self.sharpen(ctx, &id);
+            opened.sharp = self.sharpen(ctx, &id, vec2(CARD_WIDE, MOST));
         } else {
             opened.tall = ctx.fonts_mut(|fonts| fonts.layout_job(opened.job())).size().y.ceil();
             opened.card = (opened.tall + 2.0 * PAD).min(most);
@@ -97,9 +119,9 @@ impl App {
     }
 
     /// The whole picture, made as small as it's shown. That can take a moment, so it's done beside, and the small one is there first.
-    fn sharpen(&self, ctx: &egui::Context, id: &str) -> Option<mpsc::Receiver<image::RgbaImage>> {
+    pub(super) fn sharpen(&self, ctx: &egui::Context, id: &str, room: Vec2) -> Option<mpsc::Receiver<image::RgbaImage>> {
         let png = self.keep(|keeper| keeper.picture(id, false)).flatten()?;
-        let room = vec2(CARD_WIDE, MOST) * ctx.pixels_per_point();
+        let room = room * ctx.pixels_per_point();
         let (send, sharp) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -234,21 +256,7 @@ impl App {
         if let Some(real) = opened.picture {
             let id = opened.id.clone();
             let texture = opened.texture.clone().or_else(|| self.texture(ui.ctx(), &id));
-            let Some(texture) = texture else {
-                return write_mid(ui.painter(), card.center(), "Can’t be read", medium(13.0), card.width() - 2.0 * PAD, QUIET);
-            };
-            // Whole, and never bigger than it is.
-            let size = real * (card.width() / real.x).min(card.height() / real.y).min(1.0);
-            let fills = card.size() - size;
-            let place = Rect::from_center_size(card.center(), size);
-            // The small one from the list has only the middle of the picture, so it's shown the same way until the sharp one is there.
-            let part = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-            let have = texture.resolution_vec2();
-            let same = (have.x / have.y - real.x / real.y).abs() < 0.05 * real.x / real.y;
-            let place = if same { place } else { Rect::from_center_size(place.center(), have * (place.width() / have.x).min(place.height() / have.y)) };
-            let corners = if fills.x < 1.0 && fills.y < 1.0 && same { round } else { CornerRadius::same(3) };
-            ui.painter().add(egui::epaint::RectShape::filled(place, corners, Color32::WHITE).with_texture(texture.id(), part));
-            return;
+            return whole_picture(ui.painter(), card, 13, texture.as_ref(), real);
         }
         let (job, tall) = (opened.job(), opened.tall);
         let list = card.shrink2(vec2(0.0, 1.0));

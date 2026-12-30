@@ -23,6 +23,8 @@ const TEAL: Color32 = Color32::from_rgb(0x2F, 0xA8, 0xB5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
+    /// Everything that was copied, as a table.
+    Copies,
     General,
     History,
     Privacy,
@@ -78,7 +80,7 @@ fn page_turned() -> Id {
 }
 
 /// How much it takes, in as few letters as it can be said.
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     let megabytes = bytes as f64 / f64::from(1 << 20);
     match bytes {
         0 => "Copy something".into(),
@@ -89,7 +91,7 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn copies(many: usize) -> String {
+pub(super) fn copies(many: usize) -> String {
     match many {
         0 => "No copies yet".into(),
         1 => "1 copy".into(),
@@ -157,8 +159,9 @@ impl App {
         // It comes up a little as it appears.
         let still = room;
         let room = room.translate(vec2(0.0, motion::near(&ctx, 8.0 * (1.0 - gone))));
-        let page = &fade(ui, "page", gone);
+        let page = &mut fade(ui, "page", gone);
         match settings.section {
+            Section::Copies => self.copies_page(page, room),
             Section::General => self.general(page, room),
             Section::History => self.history_page(page, room),
             Section::Privacy if settings.ignored => self.ignored(page, room),
@@ -174,7 +177,7 @@ impl App {
                 self.ask(None);
             } else if settings.ignored {
                 self.leave_ignored(&ctx);
-            } else {
+            } else if settings.section != Section::Copies || !self.leave_copy(&ctx) {
                 return self.close();
             }
         }
@@ -196,9 +199,10 @@ impl App {
         let now = self.settings.map(|s| s.section);
         let many = self.keep(|keeper| keeper.clips().len()).unwrap_or(0);
         for (section, top, icon, colour, words) in [
-            (Section::General, 55.0, Icon::Sliders, GREY, "General"),
-            (Section::History, 91.0, Icon::Clock, BLUE, "History"),
-            (Section::Privacy, 127.0, Icon::Lock, LEAF, "Privacy"),
+            (Section::Copies, 55.0, Icon::Sheets, PINK, "Copies"),
+            (Section::General, side.bottom() - 152.0, Icon::Sliders, GREY, "General"),
+            (Section::History, side.bottom() - 116.0, Icon::Clock, BLUE, "History"),
+            (Section::Privacy, side.bottom() - 80.0, Icon::Lock, LEAF, "Privacy"),
             (Section::About, side.bottom() - 44.0, Icon::Info, GREY, "About"),
         ] {
             let rect = place(top);
@@ -208,7 +212,7 @@ impl App {
             focused(painter, rect, 9.0, &answer);
             badge(painter, rect.left_center() + vec2(20.0, 0.0), icon, colour, 22.0);
             write(painter, rect.left_center() + vec2(41.0, 0.0), words, medium(14.0), 100.0, TEXT);
-            if section == Section::History && many > 0 {
+            if section == Section::Copies && many > 0 {
                 write_to(painter, rect.right_center() - vec2(10.0, 0.0), &many.to_string(), medium(12.5), 40.0, QUIET);
             }
             if section == Section::About {
@@ -216,6 +220,8 @@ impl App {
             }
             if answer.clicked() {
                 self.settings = Some(Settings { section, ignored: false, ask: None });
+                self.table.put_away();
+                self.textures.clear();
                 self.turn_page(&ctx);
             }
         }
@@ -735,7 +741,7 @@ fn rows(room: Rect, top: f32, at: usize, many: f32) -> Rect {
 }
 
 /// The same place, showing through.
-fn fade(ui: &egui::Ui, name: &str, there: f32) -> egui::Ui {
+pub(super) fn fade(ui: &egui::Ui, name: &str, there: f32) -> egui::Ui {
     let area = ui.clip_rect();
     let mut part = egui::Ui::new(ui.ctx().clone(), ui.scope_id().with(("part", name)), UiBuilder::new().layer_id(ui.layer_id()).max_rect(area));
     part.set_clip_rect(area);
@@ -751,7 +757,7 @@ fn opened(ui: &egui::Ui, name: &str, card: Rect, there: f32) -> egui::Ui {
 }
 
 /// One of the drawings, `size` high.
-fn draw(painter: &Painter, at: Pos2, icon: Icon, size: f32, width: f32, ink: Color32) {
+pub(super) fn draw(painter: &Painter, at: Pos2, icon: Icon, size: f32, width: f32, ink: Color32) {
     let corner = at - Vec2::splat(size / 2.0);
     let width = width * size / 16.0;
     for line in icon.lines() {
@@ -792,29 +798,29 @@ fn badge(painter: &Painter, middle: Pos2, icon: Icon, colour: Color32, size: f32
 }
 
 /// On one line, starting at `at` and centred on its height.
-fn write(painter: &Painter, at: Pos2, words: &str, font: egui::FontId, wide: f32, ink: Color32) {
+pub(super) fn write(painter: &Painter, at: Pos2, words: &str, font: egui::FontId, wide: f32, ink: Color32) {
     parts::write(painter, at, cut(painter, words, font, wide, ink));
 }
 
 /// The same, ending there.
-fn write_to(painter: &Painter, end: Pos2, words: &str, font: egui::FontId, wide: f32, ink: Color32) {
+pub(super) fn write_to(painter: &Painter, end: Pos2, words: &str, font: egui::FontId, wide: f32, ink: Color32) {
     let galley = cut(painter, words, font, wide, ink);
     parts::write(painter, end - vec2(galley.size().x, 0.0), galley);
 }
 
 /// Whether it's pointed at or has the keyboard, from 0 to 1.
-fn near(ctx: &egui::Context, answer: &Response) -> f32 {
+pub(super) fn near(ctx: &egui::Context, answer: &Response) -> f32 {
     motion::turn(ctx, answer.id.with("near"), answer.hovered() || answer.has_focus(), motion::QUICK)
 }
 
 /// For whoever uses the keyboard.
-fn focused(painter: &Painter, rect: Rect, radius: f32, answer: &Response) {
+pub(super) fn focused(painter: &Painter, rect: Rect, radius: f32, answer: &Response) {
     if answer.has_focus() {
         painter.rect_stroke(rect, round(radius), Stroke::new(1.5, BLUE), StrokeKind::Inside);
     }
 }
 
-fn title(ui: &egui::Ui, room: Rect, words: &str) {
+pub(super) fn title(ui: &egui::Ui, room: Rect, words: &str) {
     write(ui.painter(), room.min + vec2(0.0, 13.0), words, bold(20.0), room.width() - 40.0, TEXT);
 }
 

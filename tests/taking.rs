@@ -3,7 +3,7 @@ mod common;
 
 use clips::{
     board::{Around, Format, Fronts, LATELY, MOST_TEXT, Memory, Raw, Rules, Skip, Taken, Who, take, wait},
-    clip::{Body, Source, ago, is_colour, is_link},
+    clip::{Body, Source, ago, hsl, is_colour, is_link, rgb},
     shapes,
 };
 use common::app;
@@ -426,4 +426,18 @@ fn text_keeps_what_it_looks_like() {
         left_alone(&both, notes(), &[Who::App(app(who)), notes()], Skip::Near(who));
     }
     left_alone(&[both[0], both[1], (Format::NoMonitor, &[0])], notes(), &[notes()], Skip::Private);
+}
+
+#[test]
+fn a_colour_is_read_the_way_a_browser_does() {
+    for (words, there) in [
+        ("#3F82EE", [63, 130, 238, 255]), ("#fff", [255; 4]), ("#1af8", [17, 170, 255, 136]), ("#11aaff80", [17, 170, 255, 128]), (" rgb(139, 123, 255) ", [139, 123, 255, 255]), ("rgb(100% 0% 50% / 50%)", [255, 0, 128, 128]),
+        ("rgba(300, -4, 7.4, 0.25)", [255, 0, 7, 64]), ("hsl(0, 100%, 50%)", [255, 0, 0, 255]), ("hsl(120deg 100% 25%)", [0, 128, 0, 255]), ("hsl(-120, 100%, 50%)", [0, 0, 255, 255]), ("hsla(39, 100%, 50%, .5)", [255, 166, 0, 128]), ("hsl(200, 0%, 50%)", [128, 128, 128, 255]),
+    ] {
+        assert_eq!(rgb(words), Some(there), "{words}");
+    }
+    assert!(["blue", "#12", "rgb(1, 2)", "#ggg", "rgb()"].iter().all(|no| rgb(no).is_none()));
+    for (colour, there) in [([63, 130, 238], (217, 84, 59)), ([255; 3], (0, 0, 100)), ([0; 3], (0, 0, 0)), ([255, 0, 0], (0, 100, 50)), ([255, 0, 1], (0, 100, 50)), ([0, 128, 0], (120, 100, 25))] {
+        assert_eq!(hsl(colour), there, "{colour:?}");
+    }
 }

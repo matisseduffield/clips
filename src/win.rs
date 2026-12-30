@@ -15,17 +15,46 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, LocalFree, SetLastError, WPARAM},
-    Globalization::{NormalizationD, NormalizeString},
+    Foundation::{FILETIME, SYSTEMTIME},
+    Globalization::{GetTimeFormatEx, NormalizationD, NormalizeString, TIME_NOSECONDS},
     Graphics::{Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, Gdi::*},
     Security::Cryptography::*,
     Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
-    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::*, Registry::*, SystemInformation::GetTickCount64, Threading::*},
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::*, Registry::*, SystemInformation::GetTickCount64, Threading::*, Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime}},
     UI::{Accessibility::*, WindowsAndMessaging::*},
 };
 use zeroize::{Zeroize, Zeroizing};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+// ------------------------------------------------------------ the clock
+
+/// What the clock on the wall says, and its time the way Windows is set to write it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Local {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub time: String,
+}
+
+/// Seconds since 1970, here.
+pub fn local(at: u64) -> Local {
+    // Windows counts in tenths of a microsecond, from 1601.
+    let ticks = at.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut world, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        if FileTimeToSystemTime(&file, &mut world) == 0 || SystemTimeToTzSpecificLocalTime(ptr::null(), &world, &mut here) == 0 {
+            return Local::default();
+        }
+        let mut letters = [0u16; 40];
+        let long = GetTimeFormatEx(ptr::null(), TIME_NOSECONDS, &here, ptr::null(), letters.as_mut_ptr(), letters.len() as i32);
+        let time = String::from_utf16_lossy(&letters[..usize::try_from(long - 1).unwrap_or(0)]);
+        Local { year: here.wYear, month: here.wMonth, day: here.wDay, time }
+    }
 }
 
 // ------------------------------------------------------------ the key
@@ -745,6 +774,14 @@ mod tests {
         assert!(known().iter().all(Option::is_some));
         assert_eq!(*plain("Ünïted ŻÓŁĆ, Straße"), "united zołc, straße");
         assert_eq!(*plain("Ελλάδα ガ 한"), *bare("ελλάδα ガ 한"));
+    }
+
+    #[test]
+    fn the_clock_on_the_wall_is_asked_of_windows() {
+        let there = local(1_800_000_000);
+        // It was the 15th of January 2027 at eight in the morning in London, and within a day of that everywhere.
+        assert!((there.year, there.month) == (2027, 1) && (14..=16).contains(&there.day) && there.time.contains(':'), "{there:?}");
+        assert_eq!(local(u64::MAX), Local::default());
     }
 
     #[test]

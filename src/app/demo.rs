@@ -80,16 +80,52 @@ pub fn all() -> Vec<(u64, &'static str, New)> {
     ]
 }
 
+/// What was copied before all of that, for the big window.
+#[cfg(any(test, feature = "demo"))]
+fn older() -> Vec<(u64, &'static str, New)> {
+    let text = |words: &str| New::Text(words.into());
+    let picture = |picture: RgbaImage| New::Picture(shapes::shot_of(&picture).unwrap());
+    let day = 86_400;
+    vec![
+        (27 * day, "Notes", text("Wi-Fi at the cabin: ask Robin")),
+        (26 * day, "Browser", text("https://www.example.com/walks/eastbridge-to-the-old-mill")),
+        (25 * day + 7200, "Editor", text("hsl(152, 56%, 48%)")),
+        (25 * day, "Mail", text("Hi Alex,\n\nThe boat leaves at ten from the small pier, so let’s meet at half past nine. The café next to it opens at eight if you’d like breakfast first.\n\nThings to bring:\n• a warm jumper, it’s always windy on the water\n• the tickets, printed or on your phone\n• something for lunch, as there’s no shop on the island\n\nThe last boat back is at half past four. If the weather turns they put up a sign at the pier in the morning, and we’ll go to the museum instead.\n\nSee you there,\nRobin")),
+        (22 * day, "Paint", picture(hills(1600, 600, true))),
+        (21 * day, "Files", New::Files(vec!["C:\\Made up\\Budget 2027.xlsx".into(), "C:\\Made up\\Notes.txt".into()])),
+        (20 * day, "Browser", text("https://library.example.org/opening-hours")),
+        (18 * day, "Notes", text("Paint for the hallway: warm white, two tins")),
+        (17 * day, "Editor", text("#FF9E84")),
+        (15 * day, "Mail", text("Your parcel is at the corner shop, bring the card")),
+        (14 * day, "Browser", picture(chart(1200, 900))),
+        (12 * day, "Browser", text("https://www.birchandbloom.example/recipes/sourdough")),
+        (11 * day, "Notes", text("Dentist, Tuesday at 9:40")),
+        (10 * day, "Files", New::Files(vec!["C:\\Made up\\Tickets.pdf".into()])),
+    ]
+}
+
+#[cfg(any(test, feature = "demo"))]
+pub fn fill_more_at(keeper: &mut Keeper, now: u64) {
+    for (ago, name, new) in older() {
+        keeper.add(new, source(name), now - ago).unwrap();
+    }
+    fill_all(keeper, now);
+}
+
 /// Which of them is pinned.
 const PINNED: &str = "12 Harbour Lane, Eastbridge";
 
 pub fn fill_at(keeper: &mut Keeper, now: u64) {
     if keeper.clips().is_empty() {
-        for (ago, name, new) in all() {
-            let id = keeper.add(new, source(name), now - ago).unwrap();
-            if keeper.get(&id).and_then(|clip| clip.body.text()) == Some(PINNED) {
-                keeper.pin(&id, true, now - ago).unwrap();
-            }
+        fill_all(keeper, now);
+    }
+}
+
+fn fill_all(keeper: &mut Keeper, now: u64) {
+    for (ago, name, new) in all() {
+        let id = keeper.add(new, source(name), now - ago).unwrap();
+        if keeper.get(&id).and_then(|clip| clip.body.text()) == Some(PINNED) {
+            keeper.pin(&id, true, now - ago).unwrap();
         }
     }
 }
@@ -133,5 +169,5 @@ pub fn folder() -> std::path::PathBuf {
 pub fn fill(keeper: &mut Keeper) {
     let now = clips::engine::now();
     let _ = keeper.clear(true, now);
-    fill_at(keeper, now);
+    fill_more_at(keeper, now);
 }

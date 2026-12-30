@@ -74,7 +74,10 @@ fn whole(screen: &Screen, diary: &Diary) {
     assert!(app.closed || app.chosen.is_none_or(|at| at < app.shown.len()), "the light is on nothing, after {last:?}");
     assert!(app.scroll.is_finite() && app.scroll >= 0.0 && app.high.is_finite(), "after {last:?}");
     if app.closed || app.settings.is_some() {
-        assert!(app.shown.is_empty() && app.opened.is_none() && app.search.is_empty() && app.textures.is_empty() && app.made.is_none(), "something of it is left, after {last:?}");
+        assert!(app.shown.is_empty() && app.opened.is_none() && app.search.is_empty() && app.made.is_none(), "something of it is left, after {last:?}");
+    }
+    if app.settings.is_none_or(|settings| settings.section != Section::Copies) {
+        assert!(app.table.is_empty() && (app.settings.is_none() && !app.closed || app.textures.is_empty()), "something of the table is left, after {last:?}");
     }
     if app.closed {
         assert!(app.settings.is_none() && !app.leaving && !app.had_focus, "{:?} after {last:?}", (app.settings, app.leaving, app.had_focus));
@@ -127,6 +130,14 @@ fn act(screen: &mut Screen, dice: &mut Dice) -> String {
         screen.frame(vec![E::PointerMoved(at), button(at, which, true)]);
         screen.frame(vec![button(at, which, false)]);
     };
+    // The buttons in the table have no words, and there are too many other places.
+    if screen.app.table.open.is_some() && dice.roll(3) == 0
+        && let Some((_, copy)) = screen.texts.iter().rfind(|(text, _)| text == "Copy")
+    {
+        let nth = dice.roll(3);
+        press(screen, pos2([copy.center().x, 762.0, 804.0][nth], copy.center().y));
+        return format!("{} in the table, {} left", ["copy", "pin", "bin"][nth], screen.app.table.ids().len());
+    }
     match dice.roll(34) {
         0..=8 => {
             let Some((word, place)) = word else { return "nothing to press".into() };
@@ -193,7 +204,7 @@ fn act(screen: &mut Screen, dice: &mut Dice) -> String {
             event.into()
         }
         25 => {
-            let section = *dice.one(&[Section::General, Section::History, Section::Privacy, Section::About]);
+            let section = *dice.one(&[Section::Copies, Section::Copies, Section::General, Section::History, Section::Privacy, Section::About]);
             // Nothing in it can be pressed while it goes.
             if screen.app.leaving {
                 return "going".into();
@@ -395,7 +406,7 @@ fn settings_with_nonsense_in_them_never_stop_it() {
         screen.app.keep(|keeper| demo::fill_at(keeper, NOW));
         screen.app.tidy();
         screen.open(false);
-        for section in [Section::General, Section::History, Section::Privacy, Section::About] {
+        for section in [Section::Copies, Section::Copies, Section::General, Section::History, Section::Privacy, Section::About] {
             screen.settings(section);
         }
         LATER.set(100);

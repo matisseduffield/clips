@@ -384,6 +384,91 @@ fn moving_pictures() {
     });
 }
 
+/// The big window's table.
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn copies_pictures() {
+    use settings::Section;
+    let folder = PathBuf::from(std::env::var_os("CLIPS_PICTURES").expect("CLIPS_PICTURES says where they go"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), 2.0, WALL).save(folder.join(format!("{name}.png"))).unwrap();
+    let full = || {
+        let mut s = Screen::empty(2.0);
+        s.app.keep(|keeper| demo::fill_more_at(keeper, tests::NOW));
+        s.settings(Section::Copies);
+        s
+    };
+    std::thread::scope(|all| {
+        all.spawn(|| {
+            let mut s = full();
+            save("t01 table", &s);
+            s.point(s.at("Milk"));
+            save("t02 pointed at", &s);
+            for (at, words) in ["Picture", "https://maps", "#3F", "Milk", "Harbour.jpg"].into_iter().enumerate() {
+                let mut s = full();
+                let at_ = s.texts.iter().find(|(text, _)| text.contains(words.trim_start_matches("https://"))).unwrap().1.center();
+                s.click(at_);
+                s.wait(0.5);
+                if at == 0 {
+                    for _ in 0..200 {
+                        s.wait(0.1);
+                        if s.app.table.is_sharp() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    s.wait(0.3);
+                }
+                save(&format!("t1{at} open"), &s);
+            }
+        });
+        all.spawn(|| {
+            let mut s = full();
+            s.write("cabin robin alex");
+            save("t20 nothing found", &s);
+            s.key(Key::Escape);
+            s.write("boat");
+            s.key(Key::Enter);
+            s.wait(0.5);
+            save("t21 long text", &s);
+            let at = s.texts.iter().rfind(|(text, _)| text == "Copy").unwrap().1.center();
+            s.click(at);
+            s.wait(0.4);
+            save("t22 pressed", &s);
+        });
+        all.spawn(|| {
+            let mut s = full();
+            s.press("Kind");
+            save("t30 by kind", &s);
+            s.press("Images");
+            save("t31 images", &s);
+            s.press("Pinned");
+            save("t32 pinned", &s);
+            s.point(pos2(500.0, 300.0));
+            s.press("All");
+            s.press("Copied");
+            s.point(pos2(500.0, 300.0));
+            for _ in 0..8 {
+                s.wheel(-1.0);
+            }
+            s.wait(0.5);
+            save("t33 the end", &s);
+            let mut s = Screen::empty(2.0);
+            for (at, name) in ["Windows PowerShell", "Visual Studio Code", "Google Chrome", "Microsoft Edge", "Brave Browser", "Notepad"].into_iter().enumerate() {
+                s.app.keep(|keeper| keeper.add(clips::keeper::New::Text(format!("Line {at}, and some more words that go on")), demo::source(name), tests::NOW).map(drop));
+            }
+            s.app.keep(|keeper| keeper.add(clips::keeper::New::Text("#3F82EE".into()), demo::source("Visual Studio Code"), tests::NOW - 80_000).map(drop));
+            s.settings(Section::Copies);
+            save("t36 long names", &s);
+            let mut s = Screen::empty(2.0);
+            s.settings(Section::Copies);
+            save("t34 empty", &s);
+            s.press("Links");
+            save("t35 no links", &s);
+        });
+    });
+}
+
 /// Copies with letters that only Windows' own fonts have.
 #[test]
 #[ignore = "only when pictures are wanted"]

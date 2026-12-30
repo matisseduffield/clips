@@ -32,6 +32,7 @@ use zeroize::Zeroize;
 
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
+mod copies;
 mod history;
 mod opened;
 mod pages;
@@ -181,6 +182,10 @@ pub struct App {
     browse: fn(&str),
     /// Always the same in tests and pictures.
     clock: fn() -> u64,
+    /// What the clock on the wall said then.
+    local: fn(u64) -> win::Local,
+    /// The table of everything that was copied, in the settings' window.
+    table: copies::Table,
     free: i32,
     tall: f32,
     /// Drawn, but nobody has seen it yet: everything's still at its start.
@@ -328,6 +333,8 @@ impl App {
             },
             browse: platform::open_page,
             clock: engine::now,
+            local: win::local,
+            table: copies::Table::default(),
             free: i32::MAX,
             tall: f32::INFINITY,
             unseen: true,
@@ -795,6 +802,7 @@ impl App {
         self.shown.clear();
         self.made = None;
         self.search.zeroize();
+        self.table.put_away();
         self.faces.clear();
         self.programs.clear();
         self.asked = None;

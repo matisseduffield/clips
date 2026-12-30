@@ -202,7 +202,10 @@ impl App {
             self.sort_by(ui.ctx(), Filter::ALL[at]);
         }
         if gear(ui, title.right_center() - vec2(8.0, 0.0)) {
-            return self.open_settings(ui.ctx(), Section::General);
+            let tab = self.filter.into();
+            self.open_settings(ui.ctx(), Section::Copies);
+            self.table.tab = tab;
+            return;
         }
         let list = Rect::from_min_size(sheet.min + vec2(MARGIN, TITLE), vec2(INSIDE, self.high));
         let bar = bar(sheet);
@@ -612,11 +615,15 @@ impl App {
         } else if self.prefs.paused {
             self.pause(false);
         } else {
-            let now = (self.clock)();
-            let own = Source { name: NAME.into(), path: String::new() };
-            self.attempt(|keeper| keeper.add(clips::keeper::New::Text("Click me to copy me".into()), own, now).map(drop));
+            self.add_example();
         }
         self.to_top(ui.ctx());
+    }
+
+    pub(super) fn add_example(&mut self) {
+        let now = (self.clock)();
+        let own = Source { name: NAME.into(), path: String::new() };
+        self.attempt(|keeper| keeper.add(clips::keeper::New::Text("Click me to copy me".into()), own, now).map(drop));
     }
 
     fn draw_note(&mut self, ui: &egui::Ui, rect: Rect) {
@@ -637,7 +644,7 @@ impl App {
     }
 
     /// Nothing is thrown away here: whatever is chosen, the old files are put aside.
-    fn draw_broken(&mut self, ui: &egui::Ui, sheet: Rect, why: &Broken) {
+    pub(super) fn draw_broken(&mut self, ui: &egui::Ui, sheet: Rect, why: &Broken) {
         let buttons: &[(&str, Kind)] = match why {
             Broken::Damaged { spare: true } => &[("Go back to last save", Kind::Main), ("Start new", Kind::Quiet)],
             Broken::Damaged { .. } | Broken::Key => &[("Start new", Kind::Main)],
@@ -686,7 +693,7 @@ pub(super) fn bar(sheet: Rect) -> Rect {
 }
 
 /// A drawing, a few words and buttons, all in the middle. Gives back which was pressed.
-fn empty_page(ui: &egui::Ui, area: Rect, words: &str, colour: Color32, glad: bool, buttons: &[(&str, Kind)]) -> Option<usize> {
+pub(super) fn empty_page(ui: &egui::Ui, area: Rect, words: &str, colour: Color32, glad: bool, buttons: &[(&str, Kind)]) -> Option<usize> {
     let (drawing, gap, line, high) = (50.0, 14.0, 18.0, 32.0);
     let all = drawing + gap + line + gap + high;
     let (x, top) = (area.center().x, motion::near(ui.ctx(), area.center().y - all / 2.0));

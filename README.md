@@ -5,10 +5,11 @@
 
 - **Windows + V** opens it right where you're typing. Type to search, press Enter to paste, bold and links included, or **Shift + Enter** for plain text. Right-click a copy to see all of it.
 - **Text, links, colours, pictures and files,** each on its own if you like.
+- **All of it in one table,** behind the gear: sort it, search it, and open a line to see the whole copy.
 - **Pin** what you use a lot. The rest goes after 30 days, or whenever you choose.
 - **Private.** The history is encrypted, and anything a password manager marks as private is never kept.
 
-<p align="center"><img src="docs/moving.webp" width="100%" align="top" alt="Clips moving: everything you copied, found by typing, and a right-click that shows all of it"><img src="docs/search.webp" width="33.33%" align="top" alt="Search: Just start typing"><img src="docs/open.webp" width="33.33%" align="top" alt="All of it: Right-click a copy"><img src="docs/images.webp" width="33.33%" align="top" alt="Images: As pictures"><img src="docs/history.webp" width="100%" align="top" alt="You choose what stays: And for how long"></p>
+<p align="center"><img src="docs/moving.webp" width="100%" align="top" alt="Clips moving: everything you copied, found by typing, and a right-click that shows all of it"><img src="docs/search.webp" width="33.33%" align="top" alt="Search: Just start typing"><img src="docs/open.webp" width="33.33%" align="top" alt="All of it: Right-click a copy"><img src="docs/images.webp" width="33.33%" align="top" alt="Images: As pictures"><img src="docs/table.webp" width="100%" align="top" alt="All of it in one table: Sort it, search it, and open a line to see the whole copy"></p>
 
 Windows may warn the first time, because the program isn't signed: choose **More info**, then **Run anyway**.
 

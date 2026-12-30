@@ -215,6 +215,11 @@ impl Clip {
         Some(if link.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("www.")) { format!("https://{link}") } else { link.to_owned() })
     }
 
+    /// How much room it takes, with what's in files of its own.
+    pub fn bytes(&self) -> u64 {
+        self.body.weight() as u64 + self.styled + if let Body::Picture { bytes, .. } = self.body { bytes } else { 0 }
+    }
+
     /// What it is, in a word.
     pub fn kind(&self) -> &'static str {
         match self.body {
@@ -282,6 +287,55 @@ pub fn is_colour(text: &str) -> bool {
     let Some(inside) = ["rgba(", "rgb(", "hsla(", "hsl("].iter().find_map(|start| small.strip_prefix(start)).and_then(|rest| rest.strip_suffix(')')) else { return false };
     let parts: Vec<&str> = inside.split([',', ' ', '/']).filter(|part| !part.is_empty()).collect();
     matches!(parts.len(), 3 | 4) && parts.iter().all(|part| part.trim_end_matches('%').trim_end_matches("deg").parse::<f32>().is_ok_and(f32::is_finite))
+}
+
+/// The colour that's written there: red, green, blue and how solid it is. None if it isn't one.
+pub fn rgb(text: &str) -> Option<[u8; 4]> {
+    let text = text.trim();
+    if !is_colour(text) {
+        return None;
+    }
+    if let Some(digits) = text.strip_prefix('#') {
+        let one = |at: usize| u8::from_str_radix(&digits[at..at + 1], 16).ok().map(|digit| digit * 17);
+        let two = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
+        return Some(match digits.len() {
+            3 => [one(0)?, one(1)?, one(2)?, 255],
+            4 => [one(0)?, one(1)?, one(2)?, one(3)?],
+            6 => [two(0)?, two(2)?, two(4)?, 255],
+            _ => [two(0)?, two(2)?, two(4)?, two(6)?],
+        });
+    }
+    let small = text.to_lowercase();
+    let (name, inside) = small.strip_suffix(')')?.split_once('(')?;
+    let parts: Vec<&str> = inside.split([',', ' ', '/']).filter(|part| !part.is_empty()).collect();
+    let number = |part: &str| part.trim_end_matches('%').trim_end_matches("deg").parse::<f32>().ok();
+    // As a part of the whole, which is `most` without a percent sign.
+    let part = |at: usize, most: f32| number(parts[at]).map(|value| (value / if parts[at].ends_with('%') { 100.0 } else { most }).clamp(0.0, 1.0));
+    let solid = if parts.len() > 3 { part(3, 1.0)? } else { 1.0 };
+    let byte = |value: f32| (value * 255.0).round() as u8;
+    if name.starts_with("rgb") {
+        return Some([byte(part(0, 255.0)?), byte(part(1, 255.0)?), byte(part(2, 255.0)?), byte(solid)]);
+    }
+    let (hue, full, light) = (number(parts[0])?.rem_euclid(360.0) / 30.0, part(1, 100.0)?, part(2, 100.0)?);
+    let far = full * light.min(1.0 - light);
+    let one = |start: f32| {
+        let at = (start + hue) % 12.0;
+        byte(light - far * (at - 3.0).min(9.0 - at).clamp(-1.0, 1.0))
+    };
+    Some([one(0.0), one(8.0), one(4.0), byte(solid)])
+}
+
+/// The same colour as a style sheet's `hsl` has it: degrees, and two percentages.
+pub fn hsl([r, g, b]: [u8; 3]) -> (u16, u8, u8) {
+    let [r, g, b] = [r, g, b].map(|part| f32::from(part) / 255.0);
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    let (light, far) = ((most + least) / 2.0, most - least);
+    let percent = |part: f32| (part * 100.0).round() as u8;
+    if far == 0.0 {
+        return (0, 0, percent(light));
+    }
+    let hue = if most == r { (g - b) / far } else if most == g { (b - r) / far + 2.0 } else { (r - g) / far + 4.0 };
+    ((hue * 60.0).rem_euclid(360.0).round() as u16 % 360, percent(far / (1.0 - (2.0 * light - 1.0).abs())), percent(light))
 }
 
 /// How long ago, in words.
