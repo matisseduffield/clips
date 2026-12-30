@@ -20,10 +20,19 @@ use zeroize::Zeroizing;
 
 pub type Then = Box<dyn FnOnce() + Send>;
 
+/// How text goes back to the clipboard. Everything else is always as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum As {
+    /// With its bold, colours and links, if those were kept.
+    Copied,
+    /// Only the words.
+    Plain,
+}
+
 pub enum Job {
     New(Taken),
     /// Puts this one back on the clipboard, and then does something, if that worked.
-    Copy(String, Option<Then>),
+    Copy(String, As, Option<Then>),
     /// The limits may have changed.
     Tidy,
     /// The program is about to end. Whatever came before this is done first, and then it's answered.
@@ -386,8 +395,8 @@ impl Worker {
                     }
                 }
             }
-            Job::Copy(id, then) => {
-                if let Err(why) = self.put_back(&id) {
+            Job::Copy(id, how, then) => {
+                if let Err(why) = self.put_back(&id, how) {
                     // The popup has gone by now, and whoever picked it would only find something else pasted.
                     *self.aloud.lock().unwrap() = Some(("Nothing was copied", why));
                     return Ok(());
@@ -405,7 +414,7 @@ impl Worker {
         }
     }
 
-    fn put_back(&mut self, id: &str) -> Result<(), String> {
+    fn put_back(&mut self, id: &str, how: As) -> Result<(), String> {
         let mut all: Vec<(Format, Zeroizing<Vec<u8>>)> = vec![(Format::Ours, Zeroizing::new(vec![1]))];
         let png = {
             let state = self.state.lock().unwrap();
@@ -420,7 +429,8 @@ impl Worker {
                 other => {
                     all.push((Format::Text, shapes::text_bytes(other.text().unwrap_or_default())));
                     // Whoever pastes takes the best they understand.
-                    if self.rules.lock().unwrap().style
+                    if how == As::Copied
+                        && self.rules.lock().unwrap().style
                         && let Some(style) = keeper.style(id)
                     {
                         all.push((Format::Html, style));

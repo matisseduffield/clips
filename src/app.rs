@@ -7,7 +7,7 @@ use clips::{
     caret,
     clip::{Body, Filter, Source},
     drawing,
-    engine::{self, Engine, Job, State},
+    engine::{self, As, Engine, Job, State},
     keeper::Keeper,
     keys,
     prefs::Prefs,
@@ -686,15 +686,15 @@ impl App {
     }
 
     /// Puts one back on the clipboard and gets out of the way. If keys opened this, it then goes straight to where they were pressed.
-    fn take(&mut self, id: String) {
-        self.take_and(id, self.prefs.paste);
+    fn take(&mut self, id: String, how: As) {
+        self.take_and(id, how, self.prefs.paste);
     }
 
-    fn take_and(&mut self, id: String, paste: bool) {
+    fn take_and(&mut self, id: String, how: As, paste: bool) {
         let front = self.give_back().filter(|_| paste);
         let press = self.paste;
         self.picked = Some(id.clone());
-        self.engine.ask(Job::Copy(id, front.map(|front| Box::new(move || press(front)) as engine::Then)));
+        self.engine.ask(Job::Copy(id, how, front.map(|front| Box::new(move || press(front)) as engine::Then)));
         self.sound(Sound::Pick);
         self.close();
     }
@@ -957,6 +957,12 @@ impl eframe::App for App {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
+}
+
+/// Enter was pressed with Shift: then text goes without its bold, colours and links. To be asked before anyone takes the key.
+fn enter_as(ctx: &egui::Context) -> As {
+    let plain = ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.shift)));
+    if plain { As::Plain } else { As::Copied }
 }
 
 fn opening() -> Id {

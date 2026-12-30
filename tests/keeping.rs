@@ -4,7 +4,7 @@ mod common;
 use clips::{
     board::{Board, Format, Held, Memory, Raw, Skip, Taken, Who, take},
     clip::{Body, Filter},
-    engine::{Engine, Job, State},
+    engine::{As, Engine, Job, State},
     keeper::{DAY, Keeper, Limits, New},
     prefs::Prefs,
     shapes,
@@ -651,12 +651,12 @@ fn putting_one_back_does_not_record_it_again() {
     let ids: Vec<String> = with(&engine, |keeper| keeper.clips().iter().map(|clip| clip.id.clone()).collect());
     let version = with(&engine, |keeper| keeper.version);
     let look = |format| board.0.lock().unwrap().all.iter().find(|(there, _)| *there == format).map(|(_, bytes)| bytes.clone()).unwrap();
-    engine.ask(Job::Copy(ids[1].clone(), None));
+    engine.ask(Job::Copy(ids[1].clone(), As::Copied, None));
     done(&woken);
     assert_eq!(shapes::text(&look(Format::Text)), "Grüße\r\n✓");
     assert_eq!(board.0.lock().unwrap().all[0].0, Format::Ours, "the mark goes first");
     assert_eq!(take(&mut board.clone(), &Default::default(), &[Who::App(app("Notes"))], "clips.exe"), Err(Skip::Ours));
-    engine.ask(Job::Copy(ids[0].clone(), None));
+    engine.ask(Job::Copy(ids[0].clone(), As::Copied, None));
     done(&woken);
     assert_eq!(shapes::files(&look(Format::Files)), paths);
     assert_eq!(with(&engine, |keeper| keeper.version), version, "nothing moved");
@@ -670,7 +670,7 @@ fn a_picture_goes_there_and_back_and_trouble_is_told() {
     engine.ask(Job::New(Taken { raw: Raw::Dib(shapes::dib_v5(&own).into()), source: app("Paint") }));
     done(&woken);
     let id = with(&engine, |keeper| keeper.clips()[0].id.clone());
-    engine.ask(Job::Copy(id.clone(), None));
+    engine.ask(Job::Copy(id.clone(), As::Copied, None));
     done(&woken);
     let there = board.0.lock().unwrap().all.clone();
     assert_eq!(there.iter().map(|(format, _)| *format).collect::<Vec<_>>(), [Format::Ours, Format::DibV5, Format::Png]);
@@ -678,7 +678,7 @@ fn a_picture_goes_there_and_back_and_trouble_is_told() {
     assert_eq!(there[1].1, shapes::dib_v5(&own));
     assert_eq!(*engine.trouble.lock().unwrap(), None);
     board.0.lock().unwrap().busy = true;
-    engine.ask(Job::Copy(id, None));
+    engine.ask(Job::Copy(id, As::Copied, None));
     done(&woken);
     assert!(engine.aloud.lock().unwrap().is_some());
 }
@@ -716,7 +716,7 @@ fn one_copy_that_goes_wrong_is_not_the_end_of_all_copies() {
     let engine = Engine::start(folder.0.clone(), &Prefs::default(), Box::new(Pretend(1)), Box::new(Bad), move || {
         let _ = send.send(());
     });
-    engine.ask(Job::Copy(id, None));
+    engine.ask(Job::Copy(id, As::Copied, None));
     done(&woken);
     assert!(engine.trouble.lock().unwrap().is_some());
     engine.ask(Job::New(Taken { raw: Raw::Text("two".into()), source: app("Notes") }));
@@ -1210,12 +1210,19 @@ fn it_is_put_back_as_it_looked() {
     done(&woken);
     let id = with(&engine, |keeper| keeper.clips()[0].id.clone());
     let there = || board.0.lock().unwrap().all.clone();
-    engine.ask(Job::Copy(id.clone(), None));
+    engine.ask(Job::Copy(id.clone(), As::Copied, None));
     done(&woken);
     assert_eq!(there(), [(Format::Ours, vec![1]), (Format::Text, shapes::text_bytes("Grüße").to_vec()), (Format::Html, common::bold("Grüße"))]);
+    // Only the words, for once.
+    engine.ask(Job::Copy(id.clone(), As::Plain, None));
+    done(&woken);
+    assert_eq!(there(), [(Format::Ours, vec![1]), (Format::Text, shapes::text_bytes("Grüße").to_vec())]);
+    engine.ask(Job::Copy(id.clone(), As::Copied, None));
+    done(&woken);
+    assert_eq!(there().len(), 3);
     // Switched off, also what was kept before is pasted plain.
     engine.rules.lock().unwrap().style = false;
-    engine.ask(Job::Copy(id, None));
+    engine.ask(Job::Copy(id, As::Copied, None));
     done(&woken);
     assert_eq!(there().len(), 2);
 }

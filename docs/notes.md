@@ -32,7 +32,7 @@ At the end, also when the PC is shut down, whatever was copied just now is still
 
 If a copy can't be kept, or a pick doesn't reach the clipboard, one message from Windows says so at once (`aloud` in `src/engine.rs`).
 
-Text keeps its bold, colours and links: what programs put on the clipboard as "HTML Format" is kept beside the words, up to 4 MB each and 64 MB in all, and goes back with them, so a program that only wants plain words gets those. It's only read once a copy may be kept, never sooner than the words. It's a file in `pictures`, locked the same way, and goes with its copy. A file there never changes, which Kit's backup counts on: the same words with another look get a new one. If it's damaged, or over the 64 MB, the words are pasted plain. It isn't shown in Clips itself. "Keep bold, colours and links" under History, Advanced options, switches it off, also for what was kept before.
+Text keeps its bold, colours and links: what programs put on the clipboard as "HTML Format" is kept beside the words, up to 4 MB each and 64 MB in all, and goes back with them, so a program that only wants plain words gets those. It's only read once a copy may be kept, never sooner than the words. It's a file in `pictures`, locked the same way, and goes with its copy. A file there never changes, which Kit's backup counts on: the same words with another look get a new one. If it's damaged, or over the 64 MB, the words are pasted plain. It isn't shown in Clips itself. Shift + Enter leaves it out for one paste (`As::Plain` in `src/engine.rs`), in the list and on a copy's own page: only the words go to the clipboard, so whatever is pasted after that is plain too. What's kept doesn't change, and images and files are pasted as always. "Keep bold, colours and links" under History, Advanced options, switches it off, also for what was kept before.
 
 Files are in `%APPDATA%\Clips`: `clips.dat`, `clips latest.dat` (the save before), `pictures`, `set aside`, and `settings.json`.
 
@@ -42,7 +42,7 @@ Clips first asks for the keys the ordinary way. Windows has them already, so it 
 
 Once V has been kept, Clips presses 0xE8 itself, a key that nobody has: then the Start menu stays shut, and Windows says that Clips' keys were pressed, which lets it come to the front. Others press that same key for the first reason, Smooth each time it opens its Start and AutoHotkey too. Up to 0.4.0 Clips always listened for it along with the Windows key, so it opened on the Windows key alone. Now it only listens while it's about to press it itself, and counts (`Expected` in `src/keys.rs`).
 
-A pick is pasted by pressing Ctrl + V in the window that was in front, if it's in front again. Otherwise it's only copied.
+A pick is pasted by pressing Ctrl + V in the window that was in front, if it's in front again. Otherwise it's only copied. With Ctrl, Alt, Shift or the Windows key held that would be another shortcut, so it waits until they're let go, up to 3 seconds.
 
 `cargo test --offline --test keys -- --ignored --test-threads=1` takes the keys and really presses them, beside another listener that does as Smooth does. For Wine or a spare PC. With `windows_lets` at the end it only takes them for a moment and gives them back, without pressing anything.
 
@@ -82,7 +82,7 @@ The bar and Alt + F4 can ask the settings and the popup to close. The window lib
 
 ## Windows + V over Clips itself
 
-The window library asks for keys straight from the keyboard as well. Windows then skips Clips' own listener while a window of Clips is in front, so Windows + V went to Windows, and the release of V got lost. Clips doesn't need those, so `keys_only_once` in `popup/src/platform.rs` gives them back at the start. Over the popup Windows + V closes it, over the settings it opens the history.
+The window library asks for keys straight from the keyboard as well. Windows then skips Clips' own listener while a window of Clips is in front, so Windows + V went to Windows, and the release of V got lost. Clips doesn't need those, so `keys_only_once` in `popup/src/platform.rs` gives them back at the start. Over the popup Windows + V closes it, over the settings it opens the history. Pressed again before the popup can be seen, which takes longer on a busy PC, it changes nothing (`on_its_way`): up to 0.5.0 that closed it, and neither press seemed to do anything.
 
 ## Windows' own taskbar, and others
 

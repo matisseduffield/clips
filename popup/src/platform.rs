@@ -300,6 +300,11 @@ impl Coming {
     }
 }
 
+/// Whether the history is open but can't be seen yet, however long that takes. The settings never are: `spread` sees to that.
+fn on_its_way(coming: bool, open: bool, menu: bool) -> bool {
+    open && !menu && coming
+}
+
 /// The popup. The handle may cross threads.
 #[derive(Clone, Copy)]
 pub struct Window(isize);
@@ -540,6 +545,7 @@ impl Window {
         *COMING.lock().unwrap() = Some(Coming { asked: unsafe { GetTickCount64() }, sized: None });
         self.front();
         if !later(UNCLOAK, 90) {
+            *COMING.lock().unwrap() = None;
             self.cloak(false);
         }
     }
@@ -647,11 +653,17 @@ impl Front {
         Self::now().is_some_and(|now| (now.window, now.process) == (self.window, self.process))
     }
 
-    /// Presses Ctrl and V in it. Not if anything else is in front by then, or a key is held that would make it another shortcut.
+    /// Presses Ctrl and V in it. Not if anything else is in front by then, or a key is held that would make it another shortcut. Shift
+    /// may well be, after Shift + Enter, so that's waited for: up to 3 seconds, but only one for the window.
     pub fn paste(self) -> bool {
         const BUSY: [u16; 5] = [VK_LWIN, VK_RWIN, VK_CONTROL, VK_SHIFT, VK_MENU];
         let ready = || self.is_in_front() && unsafe { BUSY.iter().all(|key| GetAsyncKeyState(i32::from(*key)) >= 0) };
-        for _ in 0..100 {
+        let began = unsafe { GetTickCount64() };
+        loop {
+            let gone = unsafe { GetTickCount64() }.saturating_sub(began);
+            if gone > 3000 || gone > 1000 && !self.is_in_front() {
+                return false;
+            }
             if ready() {
                 // It has to find out itself which of its boxes has the keyboard.
                 std::thread::sleep(Duration::from_millis(40));
@@ -663,7 +675,6 @@ impl Front {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        false
     }
 }
 
@@ -916,6 +927,10 @@ fn still_there() -> bool {
 
 fn keyed(shell: &Shell) {
     let window = shell.window;
+    // Pressed again because nothing was to be seen yet, as on a busy PC. Closed now, it would look as if neither press did anything.
+    if on_its_way(COMING.lock().unwrap().is_some(), window.visible() && !LEAVING.load(Relaxed), MENU.load(Relaxed)) {
+        return;
+    }
     if keys_close(SPREAD.load(Relaxed), window.visible() && !LEAVING.load(Relaxed), MENU.load(Relaxed)) {
         // Whatever's typed next is for whoever had the keyboard before.
         hand_back(before());
@@ -1691,6 +1706,15 @@ mod tests {
         // Closed or on its way out, the menu, and the settings, in front or not.
         for (spread, open, menu) in [(false, false, false), (false, false, true), (false, true, true), (true, true, false), (true, true, true), (true, false, false)] {
             assert!(!keys_close(spread, open, menu), "{spread} {open} {menu}");
+        }
+    }
+
+    #[test]
+    fn the_keys_leave_a_popup_alone_that_nobody_has_seen_yet() {
+        assert!(on_its_way(true, true, false));
+        // Once it's there they close it. Closed, on its way out or as the menu, they open it.
+        for (coming, open, menu) in [(false, true, false), (true, false, false), (true, true, true), (false, false, false)] {
+            assert!(!on_its_way(coming, open, menu), "{coming} {open} {menu}");
         }
     }
 

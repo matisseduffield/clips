@@ -237,8 +237,12 @@ impl Screen {
     }
 
     pub fn key(&mut self, key: Key) {
+        self.key_with(key, Default::default());
+    }
+
+    pub fn key_with(&mut self, key: Key, modifiers: egui::Modifiers) {
         for pressed in [true, false] {
-            self.frame(vec![E::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }]);
+            self.frame(vec![E::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
         }
         self.wait(0.5);
     }
@@ -1288,6 +1292,63 @@ fn a_copy_is_pasted_or_only_copied_from_its_page() {
     s.sharp();
     s.click(s.at("Copy"));
     assert_eq!(s.put(), "");
+    assert!(s.board.0.lock().unwrap().all.iter().any(|(format, _)| *format == Format::Png));
+}
+
+#[test]
+fn shift_and_enter_pastes_only_the_words() {
+    // Of its own: other tests paste at the same time.
+    static PASTES: AtomicUsize = AtomicUsize::new(0);
+    let mut s = Screen::full(1.0);
+    s.app.paste = |_| {
+        PASTES.fetch_add(1, Relaxed);
+    };
+    let look = b"Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:0000000200\r\nStartFragment:0000000105\r\nEndFragment:0000000124\r\n<b>Harbour lights</b>\0".to_vec();
+    let add = |s: &Screen, words: &str| s.app.keep(|keeper| keeper.add(clips::keeper::New::Styled(words.into(), look.clone().into()), demo::source("Notes"), NOW + 1)).unwrap().unwrap();
+    add(&s, "Harbour lights");
+    let styled = |s: &Screen| s.board.0.lock().unwrap().all.iter().any(|(format, _)| *format == Format::Html);
+    let mut pastes = 0;
+    let mut pasted = |s: &mut Screen, plain: bool, how: &str| {
+        pastes += 1;
+        assert_eq!((s.put().as_str(), styled(s), PASTES.load(Relaxed)), ("Harbour lights", !plain, pastes), "{how}");
+        s.wait(1.0);
+        assert!(s.away(), "{how}");
+    };
+    for (plain, keys) in [(false, egui::Modifiers::NONE), (true, egui::Modifiers::SHIFT), (false, egui::Modifiers::NONE)] {
+        // The newest, right after the keys.
+        s.open_by_keys();
+        s.key_with(Key::Enter, keys);
+        pasted(&mut s, plain, "the newest");
+        // One that was searched for.
+        s.open_by_keys();
+        s.write("harbour li");
+        s.key_with(Key::Enter, keys);
+        pasted(&mut s, plain, "searched");
+        // From its own page.
+        s.open_by_keys();
+        s.key(Key::ArrowRight);
+        assert_eq!(s.app.page, Page::Copy);
+        s.key_with(Key::Enter, keys);
+        pasted(&mut s, plain, "its page");
+        // One that the Tab key went to: past the kinds and the gear.
+        s.open_by_keys();
+        let row = Id::unique(("copy", s.app.shown[0].id.as_str()));
+        s.ctx.memory_mut(|m| m.request_focus(row));
+        s.frame(Vec::new());
+        s.key_with(Key::Enter, keys);
+        pasted(&mut s, plain, "the Tab key");
+    }
+    // A click is as it was, and nothing of what's kept has changed.
+    s.open_by_keys();
+    s.click(row(0, 100.0));
+    pasted(&mut s, false, "a click");
+    assert_eq!(s.clips().iter().filter(|clip| clip.styled > 0).count(), 1);
+    // An image has no words, so it's the image.
+    s.open_by_keys();
+    s.press("Images");
+    s.key(Key::ArrowDown);
+    s.key_with(Key::Enter, egui::Modifiers::SHIFT);
+    s.put();
     assert!(s.board.0.lock().unwrap().all.iter().any(|(format, _)| *format == Format::Png));
 }
 

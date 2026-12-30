@@ -185,6 +185,7 @@ impl App {
         if let Some(why) = self.broken.clone() {
             return self.draw_broken(ui, sheet, &why);
         }
+        let how = enter_as(ui.ctx());
         let enter = self.keys(ui.ctx());
         let on = Filter::ALL.iter().position(|filter| *filter == self.filter).unwrap_or(0);
         // The words start where those of the copies do, and the gear ends where their times do.
@@ -216,7 +217,7 @@ impl App {
                 self.nothing(ui, list);
             });
         } else {
-            self.list(ui, sheet, view, list);
+            self.list(ui, sheet, view, list, how);
         }
         if !self.noted() {
             let end = Rect::from_min_max(pos2(sheet.left() + 1.0, list.bottom() - 6.0), pos2(sheet.right() - 7.0, bar.top()));
@@ -231,7 +232,7 @@ impl App {
         // What was typed in the same moment has only got to the box now.
         if enter {
             self.refresh();
-            return self.enter();
+            return self.enter(how);
         }
         if self.noted() {
             self.draw_note(ui, Rect::from_min_size(list.left_bottom() + vec2(0.0, MARGIN), vec2(INSIDE, NOTE)));
@@ -250,10 +251,10 @@ impl App {
 
     /// With something typed, Enter takes the first that was found. Opened by keys it takes the first in any case, also once the mouse
     /// has moved.
-    fn enter(&mut self) {
+    fn enter(&mut self, how: As) {
         let first = (!self.search.is_empty() || self.front.is_some()).then_some(0);
         if let Some(id) = self.chosen.or(first).and_then(|at| self.shown.get(at)).map(|shown| shown.id.clone()) {
-            self.take(id);
+            self.take(id, how);
         }
     }
 
@@ -397,8 +398,8 @@ impl App {
         });
     }
 
-    /// `list` is what's clear of the bar, and `view` ends at it.
-    fn list(&mut self, ui: &mut egui::Ui, sheet: Rect, view: Rect, list: Rect) {
+    /// `list` is what's clear of the bar, and `view` ends at it. `how` is for a copy that the Tab key went to and Enter takes.
+    fn list(&mut self, ui: &mut egui::Ui, sheet: Rect, view: Rect, list: Rect, how: As) {
         let grid = self.filter == Filter::Images;
         let (places, all) = places(&self.shown, grid);
         let scroll = self.roll(ui, sheet, list, all);
@@ -427,7 +428,7 @@ impl App {
             }
         });
         if let Some(at) = taken {
-            self.take(self.shown[at].id.clone());
+            self.take(self.shown[at].id.clone(), how);
         } else if let Some(at) = opened {
             self.look_at(ui.ctx(), at);
         } else if let Some(at) = pinned {

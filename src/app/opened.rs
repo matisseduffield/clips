@@ -138,6 +138,7 @@ impl App {
         let (id, card) = (opened.id.clone(), Rect::from_min_size(sheet.min + vec2(EDGE, HEAD), vec2(CARD_WIDE, opened.card)));
         let key = |key| ctx.input_mut(|i| i.consume_key(Default::default(), key));
         let (left, delete) = (key(Key::ArrowLeft), key(Key::Delete));
+        let how = enter_as(&ctx);
         // With the Tab key somewhere, Enter is for whatever is there.
         let enter = ctx.memory(|m| m.focused()).is_none() && key(Key::Enter);
         if self.head(ui, sheet, &ctx) || left {
@@ -162,7 +163,7 @@ impl App {
         let wide = if second.is_some() { (CARD_WIDE - MARGIN) / 2.0 } else { CARD_WIDE };
         let first = if into { ("Paste", None) } else { ("Copy", Some(Glyph::Copy)) };
         if pill(ui, row.with_max_x(row.left() + wide), first.0, first.1, true) || enter {
-            return self.take_and(id, true);
+            return self.take_and(id, how, true);
         }
         if let Some((words, drawing)) = second
             && pill(ui, row.with_min_x(row.right() - wide), words, Some(drawing), false)
@@ -175,7 +176,7 @@ impl App {
                     self.front = None;
                     self.close();
                 }
-                None => self.take_and(id, false),
+                None => self.take_and(id, how, false),
             }
         }
     }
