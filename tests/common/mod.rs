@@ -10,6 +10,8 @@ impl Folder {
     pub fn new() -> Self {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let folder = std::env::temp_dir().join(format!("clips-test-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed)));
+        // An earlier run with the same number may have been stopped halfway.
+        let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         Self(folder)
     }

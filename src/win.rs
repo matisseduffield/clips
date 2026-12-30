@@ -10,8 +10,8 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ptr,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic::{AtomicPtr, Ordering::Relaxed}, mpsc::SyncSender},
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed}, mpsc::SyncSender},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, LocalFree, SetLastError, WPARAM},
@@ -129,6 +129,27 @@ impl Board for Real {
     fn hold(&mut self) -> Option<Box<dyn Held + '_>> {
         Some(Box::new(Hold::new()?))
     }
+
+    fn read_first(&mut self) {
+        // Hardly ever takes a second try. If something else holds on to it, that isn't waited for: someone is waiting for this.
+        let until = Instant::now() + Duration::from_millis(600);
+        while !read_now() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+/// Has the thread that listens look at the clipboard right away. True if there's nothing left on it that hasn't been read.
+fn read_now() -> bool {
+    let ear = EAR.load(Relaxed);
+    if ear.is_null() || unsafe { GetClipboardSequenceNumber() } == SEEN.load(Relaxed) {
+        return true;
+    }
+    // Posted, not sent: whoever came to the front before this has to be heard of first.
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    *ASKED.lock().unwrap() = Some(send);
+    unsafe { PostMessageW(ear, READ_NOW, 0, 0) };
+    receive.recv_timeout(Duration::from_millis(300)).unwrap_or(false)
 }
 
 /// The real one, but only while Windows' count of its changes is still this. Another copy may come in while this waits for its turn,
@@ -238,6 +259,36 @@ pub fn plain(text: &str) -> Zeroizing<String> {
     if small.is_ascii() {
         return small;
     }
+    let mut out = Zeroizing::new(String::with_capacity(small.len()));
+    for letter in small.chars() {
+        match letter {
+            '\0'..='\x7F' => out.push(letter),
+            '\u{80}'..EUROPE if let Some(plain) = known()[letter as usize - 0x80] => out.push(plain),
+            // Asking for each of these would take longer than for all of it.
+            _ => return bare(&small),
+        }
+    }
+    out
+}
+
+/// The end of the letters that European languages are written with, up to where the accents start that stand by themselves.
+const EUROPE: char = '\u{250}';
+
+/// What becomes of each of those. They're asked for once. None if that isn't one letter.
+fn known() -> &'static [Option<char>] {
+    static KNOWN: OnceLock<Vec<Option<char>>> = OnceLock::new();
+    KNOWN.get_or_init(|| {
+        let ask = |letter: char| {
+            let found = bare(letter.encode_utf8(&mut [0; 4]));
+            let mut letters = found.chars();
+            letters.next().filter(|_| letters.next().is_none())
+        };
+        ('\u{80}'..EUROPE).map(ask).collect()
+    })
+}
+
+/// Without accents, by asking Windows.
+fn bare(small: &str) -> Zeroizing<String> {
     let mut units = Zeroizing::new(Vec::with_capacity(small.len()));
     units.extend(small.encode_utf16());
     // An accent becomes a letter of its own. Asked without room for them, Windows says how much is enough.
@@ -245,11 +296,35 @@ pub fn plain(text: &str) -> Zeroizing<String> {
     let mut letters = Zeroizing::new(vec![0; apart(&mut []).max(0) as usize]);
     let many = apart(&mut letters).max(0) as usize;
     if many == 0 {
-        return small;
+        return Zeroizing::new(small.to_owned());
     }
     let mut out = Zeroizing::new(String::with_capacity(3 * many));
     out.extend(char::decode_utf16(letters[..many].iter().copied()).flatten().filter(|letter| !matches!(letter, '\u{300}'..='\u{36F}')));
     out
+}
+
+/// Text to look for words in, as if it were plain.
+pub enum Searched<'a> {
+    /// Most text has no accents, and then it needn't be written out again.
+    Easy(&'a str),
+    Plain(Zeroizing<String>),
+}
+
+impl<'a> Searched<'a> {
+    pub fn new(text: &'a str) -> Self {
+        if text.is_ascii() { Self::Easy(text) } else { Self::Plain(plain(text)) }
+    }
+
+    /// Whether this is somewhere in it. The word is plain already.
+    pub fn has(&self, word: &str) -> bool {
+        let (text, word) = match self {
+            Self::Easy(text) => (text.as_bytes(), word.as_bytes()),
+            Self::Plain(text) => return text.contains(word),
+        };
+        let Some(first) = word.first() else { return true };
+        let Some(last) = text.len().checked_sub(word.len()) else { return false };
+        memchr::memchr2_iter(*first, first.to_ascii_uppercase(), &text[..=last]).any(|at| text[at..at + word.len()].eq_ignore_ascii_case(word))
+    }
 }
 
 // ------------------------------------------------------------ who it was
@@ -472,6 +547,12 @@ struct Followed {
     ear: HWND,
 }
 
+/// Windows' number for the last change of the clipboard that was looked at.
+static SEEN: AtomicU32 = AtomicU32::new(0);
+/// Who waits for an answer to `READ_NOW`.
+static ASKED: Mutex<Option<SyncSender<bool>>> = Mutex::new(None);
+const READ_NOW: u32 = WM_APP + 1;
+
 const LOOK: usize = 1;
 /// A hidden window was still in front, so it's looked at again.
 const SETTLE: usize = 2;
@@ -493,6 +574,7 @@ pub fn watch(jobs: SyncSender<Job>, rules: Arc<Mutex<Rules>>, missed: Arc<Mutex<
         kind.lpszClassName = class.as_ptr();
         RegisterClassW(&kind);
         let window = CreateWindowExW(0, class.as_ptr(), ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, ptr::null_mut(), kind.hInstance, ptr::null());
+        SEEN.store(WATCH.with_borrow(|watch| watch.as_ref().map_or(0, |watch| watch.seen)), Relaxed);
         EAR.store(window, Relaxed);
         FOLLOWED.set(Followed { ear: window, ..FOLLOWED.get() });
         let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, ptr::null_mut(), Some(came_to_front), 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -587,10 +669,22 @@ unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM
             unsafe { KillTimer(window, LOOK) };
             // Taken out meanwhile, as reading may let other messages in.
             let Some(mut watch) = WATCH.take() else { return 0 };
-            if let Some(wait) = watch.look() {
+            if let Some(wait) = watch.look(false) {
                 unsafe { SetTimer(window, LOOK, wait, None) };
             }
             WATCH.set(Some(watch));
+        }
+        READ_NOW => {
+            let asked = ASKED.lock().unwrap().take();
+            // If it's being looked at already, that's as good.
+            let done = WATCH.take().is_some_and(|mut watch| {
+                let wait = watch.look(true);
+                WATCH.set(Some(watch));
+                wait.is_none()
+            });
+            if let Some(asked) = asked {
+                let _ = asked.try_send(done);
+            }
         }
         _ => return unsafe { DefWindowProcW(window, message, w, l) },
     }
@@ -598,8 +692,8 @@ unsafe extern "system" fn heard(window: HWND, message: u32, w: WPARAM, l: LPARAM
 }
 
 impl Watch {
-    /// If it should be tried again, in how many milliseconds.
-    fn look(&mut self) -> Option<u32> {
+    /// If it should be tried again, in how many milliseconds. One that comes `early`, in between, doesn't count as a try.
+    fn look(&mut self, early: bool) -> Option<u32> {
         let number = unsafe { GetClipboardSequenceNumber() };
         if number == self.seen {
             return None;
@@ -608,17 +702,17 @@ impl Watch {
         let lately = FRONTS.with_borrow_mut(|fronts| fronts.lately(self.at, rules.after));
         let front = in_front();
         // For a moment in between two windows there's nobody.
-        if front == Who::Nobody && self.tries < 5 {
-            self.tries += 1;
-            return board::wait(self.tries - 1, 0);
+        let gone = unsafe { GetTickCount64() }.saturating_sub(self.at);
+        if front == Who::Nobody && gone < 750 {
+            return Some(25);
         }
         if self.around.0 != number {
             self.around = (number, Around::default());
         }
         let lately = self.around.1.look(lately, front);
         match board::take(&mut Unchanged(number), &rules, &lately, &self.me) {
-            Err(Skip::Busy) if let Some(wait) = board::wait(self.tries, unsafe { GetTickCount64() }.saturating_sub(self.at)) => {
-                self.tries += 1;
+            Err(Skip::Busy) if let Some(wait) = board::wait(self.tries, gone) => {
+                self.tries += u32::from(!early);
                 return Some(wait);
             }
             Ok(taken) => {
@@ -630,6 +724,36 @@ impl Watch {
             Err(_) => {}
         }
         self.seen = number;
+        SEEN.store(number, Relaxed);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_letters_are_what_windows_makes_of_them() {
+        // Every one of them, between others that it could change along with it.
+        for letter in '\u{80}'..'\u{260}' {
+            let text = format!("A{letter}\u{301}b {letter}{letter} \u{301}Z{letter}");
+            for text in [&text, text.trim_start_matches('A'), &text.replace('\u{301}', "")] {
+                assert_eq!(*plain(text), *bare(&text.to_lowercase()), "{letter:?}");
+            }
+        }
+        assert!(known().iter().all(Option::is_some));
+        assert_eq!(*plain("Ünïted ŻÓŁĆ, Straße"), "united zołc, straße");
+        assert_eq!(*plain("Ελλάδα ガ 한"), *bare("ελλάδα ガ 한"));
+    }
+
+    #[test]
+    fn words_are_found_where_they_would_be_in_plain_text() {
+        let texts = ["", "a", "The Old LIGHTHOUSE opens @ ten [now] {Later}", "Crème Brûlée, KREM", "ll lla llama", "\u{212A}elvin"];
+        for text in texts {
+            for word in ["", "a", "light", "house", "[now]", "{now}", "{later}", "[later]", "@", "`", "creme", "krem", "llama", "llamas", "é", "kelvin", "ten"] {
+                assert_eq!(Searched::new(text).has(word), plain(text).contains(word), "{word:?} in {text:?}");
+            }
+        }
     }
 }

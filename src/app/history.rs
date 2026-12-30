@@ -100,6 +100,14 @@ fn places(shown: &[Shown], grid: bool) -> (Vec<Rect>, f32) {
     (all, y)
 }
 
+/// The one under it, with that many side by side. The last row may have one image, and that one is under both of those above it.
+pub(super) fn below(at: usize, last: usize, step: usize) -> usize {
+    if at + step <= last { at + step } else if at / step < last / step { last } else { at }
+}
+
+/// The mouse may move this far before it counts.
+const SHAKE: f32 = 6.0;
+
 impl App {
     /// From the list as it's seen now to this one.
     pub(super) fn shift_to(&self, next: &[Shown], was: Filter, is: Filter) -> Shift {
@@ -263,9 +271,9 @@ impl App {
         self.scroll = self.scroll.min(place.top()).max(place.bottom() - self.high).max(0.0);
     }
 
-    /// The arrows go through the list while the search box keeps the keyboard. Delete deletes the one they're on, and Enter takes it:
-    /// whether that was pressed is given back, as what's typed in the same moment comes first. If the Tab key went somewhere else, both
-    /// are for whatever is there.
+    /// The arrows go through the list while the search box keeps the keyboard, and so do Page Up, Page Down, Home and End. Delete deletes
+    /// the one they're on, and Enter takes it: whether that was pressed is given back, as what's typed in the same moment comes first. If
+    /// the Tab key went somewhere else, both are for whatever is there.
     fn keys(&mut self, ctx: &egui::Context) -> bool {
         let key = |key| ctx.input_mut(|i| i.consume_key(Default::default(), key));
         let (down, up) = (key(Key::ArrowDown), key(Key::ArrowUp));
@@ -276,18 +284,27 @@ impl App {
         let enter = typing && key(Key::Enter);
         // The other way they'd be for the letters.
         let open = typing && !grid && self.chosen.is_some() && key(Key::ArrowRight);
-        let delete = typing && self.chosen.is_some() && key(Key::Delete);
+        // With letters marked in the search box it's for those.
+        let marked = !self.search.is_empty() && egui::text_edit::TextEditState::load(ctx, search_box()).and_then(|box_| box_.cursor.char_range()).is_some_and(|range| !range.is_empty());
+        let delete = typing && self.chosen.is_some() && !marked && deletes(ctx);
+        let page = if key(Key::PageDown) { Some(true) } else if key(Key::PageUp) { Some(false) } else { None };
+        // With something typed these two are for the letters.
+        let end = if !self.search.is_empty() { None } else if key(Key::End) { Some(true) } else if key(Key::Home) { Some(false) } else { None };
         if self.shown.is_empty() {
             return enter;
         }
         let step = if grid && (down || up) { 2 } else { 1 };
-        if down || up || right || left {
+        if down || up || right || left || page.is_some() || end.is_some() {
             let last = self.shown.len() - 1;
-            let to = match self.chosen {
-                None => 0,
-                Some(at) if down || right => if at + step <= last { at + step } else { at },
-                Some(at) => if at >= step { at - step } else { at },
+            let to = match (self.chosen, page, end) {
+                (_, _, Some(far)) => if far { last } else { 0 },
+                (at, Some(on), _) => self.page_from(at.unwrap_or(0), on),
+                (None, ..) => 0,
+                (Some(at), ..) if down => below(at, last, step),
+                (Some(at), ..) if right => (at + 1).min(last),
+                (Some(at), ..) => if at >= step { at - step } else { at },
             };
+            (self.by_hand, self.still) = (true, None);
             self.chosen = Some(to);
             self.bring_into_view(to);
             // Or they'd take the keyboard somewhere else as well.
@@ -310,10 +327,30 @@ impl App {
             // On to the next one, which has its place now.
             self.chosen = self.chosen.or(Some(at).filter(|at| *at < self.shown.len()));
         }
-        if ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
-            self.chosen = None;
+        // A table shakes while someone's typing on it, so the mouse only counts once it has really moved.
+        if self.chosen.is_some()
+            && let Some(at) = ctx.input(|i| i.pointer.latest_pos())
+            && self.still.get_or_insert(at).distance(at) > SHAKE
+        {
+            (self.chosen, self.still) = (None, None);
         }
         enter
+    }
+
+    /// As far as what's in view goes, and always at least one row.
+    fn page_from(&self, at: usize, on: bool) -> usize {
+        let grid = self.filter == Filter::Images;
+        let places = places(&self.shown, grid).0;
+        let (last, step) = (places.len() - 1, if grid { 2 } else { 1 });
+        let fits = |to: &usize| if on { places[*to].bottom() - places[at].top() <= self.high } else { places[at].bottom() - places[*to].top() <= self.high };
+        // In the same column of the images.
+        if on {
+            let far = (at..=last).step_by(step).take_while(fits).last().unwrap_or(at);
+            far.max(below(at, last, step))
+        } else {
+            let far = (0..=at).rev().step_by(step).take_while(fits).last().unwrap_or(at);
+            far.min(if at >= step { at - step } else { at })
+        }
     }
 
     /// What the list has under the bar, without its edges.
@@ -540,8 +577,7 @@ impl App {
             let (wide, high) = small.dimensions();
             // The strip of it that's in the list.
             let seen = (wide * PICTURE as u32 / INSIDE as u32).clamp(1, high.max(1));
-            let strip = image::imageops::crop_imm(&small, 0, (high - seen.min(high)) / 2, wide, seen.min(high)).to_image();
-            let tones = image::imageops::thumbnail(&strip, TONES.0 as u32, TONES.1 as u32);
+            let tones = shapes::smaller(&small, (0, (high - seen.min(high)) / 2, wide, seen.min(high)), (TONES.0 as u32, TONES.1 as u32));
             self.tones.insert(id.to_owned(), tones.pixels().map(|dot| Color32::from_rgba_unmultiplied(dot[0], dot[1], dot[2], dot[3])).collect());
             let dots = egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw());
             ctx.load_texture(id, dots, egui::TextureOptions::LINEAR)

@@ -110,6 +110,8 @@ pub struct App {
     leaving: bool,
     /// It has gone, and nothing of what was copied is kept for it.
     closed: bool,
+    /// The icon is somewhere else than what was saved.
+    elsewhere: bool,
     /// Where it comes from and goes to.
     origin: Origin,
     /// How many new copies have been heard of.
@@ -127,6 +129,10 @@ pub struct App {
     scroll: f32,
     /// The row the arrow keys are on.
     chosen: Option<usize>,
+    /// The arrows put it there. Otherwise it's on the newest one because keys opened the popup.
+    by_hand: bool,
+    /// Where the mouse was when one was chosen.
+    still: Option<Pos2>,
     /// Pictures in view. None if one can't be read.
     textures: HashMap<String, Option<TextureHandle>>,
     /// A few colours of each of them, for what's seen through the bar.
@@ -235,7 +241,7 @@ impl App {
         app.use_prefs();
         app.read_again();
         if quietly {
-            app.waiting = true;
+            app.stay_away();
             window.hide_once_drawn();
         } else {
             // Nothing opened it, so nothing will say that it can be seen either.
@@ -248,6 +254,11 @@ impl App {
             platform::watch();
         }
         app
+    }
+
+    /// Started without being opened: there's nothing to read or draw until it is, whatever gets copied until then.
+    fn stay_away(&mut self) {
+        (self.waiting, self.closed) = (true, true);
     }
 
     fn with(window: Window, engine: Engine, prefs: Prefs, events: mpsc::Receiver<Event>) -> Self {
@@ -269,6 +280,7 @@ impl App {
             picked: None,
             leaving: false,
             closed: false,
+            elsewhere: false,
             origin: Origin::Below,
             heard: 0,
             checked: None,
@@ -282,6 +294,8 @@ impl App {
             high: 0.0,
             scroll: 0.0,
             chosen: None,
+            by_hand: false,
+            still: None,
             textures: HashMap::new(),
             tones: HashMap::new(),
             note: None,
@@ -409,6 +423,7 @@ impl App {
     }
 
     fn keep_prefs(&mut self) {
+        self.elsewhere = false;
         // A new version that's starting has the files to itself.
         if self.lent {
             return;
@@ -529,6 +544,7 @@ impl App {
 
     fn quit(&mut self) {
         self.window.hide();
+        self.keep_place();
         platform::leave();
     }
 
@@ -559,13 +575,13 @@ impl App {
                     }
                     // As with Windows' own list, Enter pastes the newest one right away and the arrows go on from there.
                     if keyed && !self.shown.is_empty() {
-                        self.chosen = Some(0);
+                        (self.chosen, self.by_hand, self.still) = (Some(0), false, None);
                     }
                     self.sound(Sound::Open);
+                    // Written down once it has closed: saving takes a moment, and the popup would come that much later.
                     let here = platform::anchor();
                     if self.prefs.anchor != here && !self.prefs.unread {
-                        self.prefs.anchor = here;
-                        self.keep_prefs();
+                        (self.prefs.anchor, self.elsewhere) = (here, true);
                     }
                 }
                 Event::Shown => {
@@ -573,6 +589,8 @@ impl App {
                     self.origin = (self.whence)(self.window);
                     motion::jump(ctx, opening(), 0.0);
                 }
+                // It went while nothing could be drawn, as with the screen off, so the fade never got to its end.
+                Event::Closed if self.leaving && !(self.visible)(self.window) => self.vanish(),
                 Event::Closed if self.settings.is_none() => self.close(),
                 Event::Closed => {}
                 // Nothing may be left to see.
@@ -673,6 +691,8 @@ impl App {
         };
         // The arrows stay on the same copy, wherever it is now.
         let on = self.chosen.and_then(|at| self.shown.get(at)).and_then(|was| shown.iter().position(|next| next.id == was.id));
+        // Copied the moment before Windows + V, it only gets here once the popup is open. It's still the newest that Enter should paste.
+        let on = if self.chosen == Some(0) && !self.by_hand && self.since.elapsed() < Duration::from_secs(1) { on.map(|_| 0) } else { on };
         self.shown = shown;
         self.made = Some(made);
         if on != std::mem::replace(&mut self.chosen, on)
@@ -714,6 +734,7 @@ impl App {
             self.updates.seen();
             self.window.gather();
             self.page = Page::History;
+            self.keep_place();
         } else if !self.leaving && !self.unseen && !motion::calm() && (self.visible)(self.window) {
             // The rest once it has faded.
             self.leaving = true;
@@ -723,6 +744,7 @@ impl App {
             self.closed = true;
             self.updates.seen();
             self.window.hide();
+            self.keep_place();
         }
     }
 
@@ -745,6 +767,14 @@ impl App {
             self.closed = true;
             self.updates.seen();
             self.window.gone();
+            self.keep_place();
+        }
+    }
+
+    /// Where the icon was, if it was somewhere else than before.
+    fn keep_place(&mut self) {
+        if self.elsewhere {
+            self.keep_prefs();
         }
     }
 
@@ -963,6 +993,21 @@ impl eframe::App for App {
 fn enter_as(ctx: &egui::Context) -> As {
     let plain = ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.shift)));
     if plain { As::Plain } else { As::Copied }
+}
+
+/// Delete was pressed just now. Held down, a key comes thirty times a second, and that would empty the list.
+fn deletes(ctx: &egui::Context) -> bool {
+    let mut pressed = false;
+    ctx.input_mut(|i| {
+        i.events.retain(|event| match event {
+            egui::Event::Key { key: Key::Delete, pressed: true, repeat, modifiers, .. } if modifiers.is_none() => {
+                pressed |= !repeat;
+                false
+            }
+            _ => true,
+        });
+    });
+    pressed
 }
 
 fn opening() -> Id {

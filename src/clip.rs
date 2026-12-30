@@ -1,8 +1,8 @@
 //! One copy, what kind it is, and how it's shown on a line.
 
-use crate::win::plain;
+use crate::win::Searched;
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// The program something was copied from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,13 +134,14 @@ impl Clip {
         if words.is_empty() {
             return true;
         }
-        let source = plain(&self.source.name);
-        let inside = match &self.body {
-            Body::Files(paths) => plain(&Zeroizing::new(paths.join("\n"))),
-            Body::Picture { .. } => plain("image picture"),
-            other => plain(other.text().unwrap_or_default()),
+        // Words have no spaces in them, so none goes from one path into the next.
+        let inside: Vec<Searched> = match &self.body {
+            Body::Files(paths) => paths.iter().map(|path| Searched::new(path)).collect(),
+            Body::Picture { .. } => vec![Searched::new("image picture")],
+            other => vec![Searched::new(other.text().unwrap_or_default())],
         };
-        words.iter().all(|word| inside.contains(word) || source.contains(word))
+        let source = Searched::new(&self.source.name);
+        words.iter().all(|word| inside.iter().any(|text| text.has(word)) || source.has(word))
     }
 
     /// One line in two parts: what's said in white, and in grey after it.
@@ -229,8 +230,16 @@ impl Clip {
 /// The first line with something on it, and no more of it than could ever be in view.
 fn first_line(text: &str) -> String {
     let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
-    let start: String = line.trim_start().chars().take(200).collect();
-    start.split_whitespace().collect::<Vec<_>>().join(" ")
+    let line = line.trim_start();
+    let start = &line[..line.char_indices().nth(200).map_or(line.len(), |(end, _)| end)];
+    let mut out = String::with_capacity(start.len());
+    for word in start.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// A link's site, and what comes after it. A name and password in front of the site are left out.

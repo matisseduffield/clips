@@ -303,28 +303,28 @@ mod pictures {
         let picture = made_up(13, 7);
         let whole = shapes::shot_of(&picture).unwrap();
         for (bits, down, solid) in [(24, false, 0), (24, true, 0), (32, false, 0), (32, true, 0), (32, false, 255)] {
-            let shot = shapes::shot(&dib(plain_dib(&picture, bits, down, solid))).unwrap();
+            let shot = shapes::shot(dib(plain_dib(&picture, bits, down, solid))).unwrap();
             assert_eq!(shot, whole, "{bits} {down} {solid}");
         }
-        assert_eq!(shapes::shot(&dib(shapes::dib_v5(&picture))).unwrap(), whole);
+        assert_eq!(shapes::shot(dib(shapes::dib_v5(&picture))).unwrap(), whole);
         // Some programs repeat which bits are which colour behind the header.
         let mut twice = shapes::dib_v5(&picture);
         let masks = twice[40..52].to_vec();
         twice.splice(124..124, masks);
-        assert_eq!(shapes::shot(&dib(twice)).unwrap(), whole);
+        assert_eq!(shapes::shot(dib(twice)).unwrap(), whole);
         // Windows may give a little more room than was asked for.
         let mut longer = shapes::dib_v5(&picture);
         longer.extend([0; 12]);
-        assert_eq!(shapes::shot(&dib(longer)).unwrap(), whole);
+        assert_eq!(shapes::shot(dib(longer)).unwrap(), whole);
         // A list of colours for old screens may come before the dots, or only its length is there.
         for (from, head) in [(plain_dib(&picture, 24, false, 0), 40), (plain_dib(&picture, 32, true, 0), 40), (shapes::dib_v5(&picture), 124)] {
             let mut listed = from;
             listed[32..36].copy_from_slice(&3u32.to_le_bytes());
-            assert_eq!(shapes::shot(&dib(listed.clone())).unwrap(), whole);
+            assert_eq!(shapes::shot(dib(listed.clone())).unwrap(), whole);
             listed.splice(head..head, [0x55; 12]);
-            assert_eq!(shapes::shot(&dib(listed)).unwrap(), whole);
+            assert_eq!(shapes::shot(dib(listed)).unwrap(), whole);
         }
-        assert_eq!(shapes::shot(&Raw::Png(Zeroizing::new(whole.png.clone()))).unwrap(), whole);
+        assert_eq!(shapes::shot(Raw::Png(Zeroizing::new(whole.png.clone()))).unwrap(), whole);
         assert_eq!(shapes::picture(&whole.png).unwrap(), picture);
     }
 
@@ -332,7 +332,7 @@ mod pictures {
     fn see_through_dots_survive_going_back() {
         let mut picture = made_up(5, 5);
         picture.put_pixel(2, 3, Rgba([10, 20, 30, 128]));
-        let shot = shapes::shot(&dib(shapes::dib_v5(&picture))).unwrap();
+        let shot = shapes::shot(dib(shapes::dib_v5(&picture))).unwrap();
         assert_eq!(shapes::picture(&shot.png).unwrap(), picture);
     }
 
@@ -348,18 +348,18 @@ mod pictures {
     #[test]
     fn nonsense_and_monsters_are_left_out() {
         for bytes in [vec![], vec![40], vec![0xFF; 200], plain_dib(&made_up(9, 9), 32, false, 0)[..100].to_vec()] {
-            assert!(shapes::shot(&Raw::Png(Zeroizing::new(bytes.clone()))).is_none());
-            let _ = shapes::shot(&dib(bytes));
+            assert!(shapes::shot(Raw::Png(Zeroizing::new(bytes.clone()))).is_none());
+            let _ = shapes::shot(dib(bytes));
         }
         // It says it's 60,000 by 60,000, and must be turned down without room being made for it.
         let mut huge = plain_dib(&made_up(1, 1), 32, false, 0);
         huge[4..8].copy_from_slice(&60_000u32.to_le_bytes());
         huge[8..12].copy_from_slice(&60_000u32.to_le_bytes());
-        assert!(shapes::shot(&dib(huge.clone())).is_none());
+        assert!(shapes::shot(dib(huge.clone())).is_none());
         huge[4..12].fill(0xFF);
         huge[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
         huge[32..36].fill(0xFF);
-        assert!(shapes::shot(&dib(huge)).is_none());
+        assert!(shapes::shot(dib(huge)).is_none());
     }
 }
 

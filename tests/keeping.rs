@@ -103,7 +103,8 @@ fn nothing_on_disk_can_be_read() {
     for file in files {
         let bytes = fs::read(&file).unwrap();
         let has = |what: &[u8]| bytes.windows(what.len()).any(|part| part == what);
-        assert!(!has(secret.as_bytes()) && !has(&wide) && !has(b"Kaleidoscope") && !has(b"PNG") && !has(b"IHDR") && !has(b"clips\""), "{file:?}");
+        // Three letters alone turn up by chance in sealed bytes, about once in a few thousand runs.
+        assert!(!has(secret.as_bytes()) && !has(&wide) && !has(b"Kaleidoscope") && !has(b"\x89PNG\r\n") && !has(b"IHDR") && !has(b"clips\""), "{file:?}");
         let name = file.to_string_lossy().into_owned();
         assert!(!name.contains(secret) && !name.ends_with(".tmp"), "{name}");
     }
@@ -660,6 +661,32 @@ fn putting_one_back_does_not_record_it_again() {
     done(&woken);
     assert_eq!(shapes::files(&look(Format::Files)), paths);
     assert_eq!(with(&engine, |keeper| keeper.version), version, "nothing moved");
+}
+
+/// Copied a moment before something else was picked: it has to be read before that goes over it.
+#[test]
+fn a_copy_nobody_read_yet_is_read_before_a_pick_goes_over_it() {
+    struct Late(Memory, Arc<Mutex<Vec<Vec<Format>>>>);
+    impl Board for Late {
+        fn hold(&mut self) -> Option<Box<dyn Held + '_>> {
+            self.0.hold()
+        }
+        fn read_first(&mut self) {
+            let there = self.0.0.lock().unwrap().all.iter().map(|(format, _)| *format).collect();
+            self.1.lock().unwrap().push(there);
+        }
+    }
+    let (folder, board, seen) = (Folder::new(), Memory::default(), Arc::default());
+    let id = open(&folder).add(text("older"), app("Notes"), clips::engine::now()).unwrap();
+    board.0.lock().unwrap().all = vec![(Format::Text, shapes::text_bytes("newest").to_vec())];
+    let (send, woken) = std::sync::mpsc::channel();
+    let engine = Engine::start(folder.0.clone(), &Default::default(), Box::new(Pretend(1)), Box::new(Late(board.clone(), Arc::clone(&seen))), move || {
+        let _ = send.send(());
+    });
+    engine.ask(Job::Copy(id, As::Copied, None));
+    done(&woken);
+    assert_eq!(*seen.lock().unwrap(), [vec![Format::Text]], "once, and with the newest still there");
+    assert_eq!(board.0.lock().unwrap().all[0].0, Format::Ours);
 }
 
 #[test]

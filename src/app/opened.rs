@@ -106,7 +106,7 @@ impl App {
             let Some(whole) = shapes::picture(&png) else { return };
             let size = vec2(whole.width() as f32, whole.height() as f32);
             let scale = (room.x / size.x).min(room.y / size.y);
-            let small = if scale < 1.0 { image::imageops::thumbnail(&whole, ((size.x * scale) as u32).max(1), ((size.y * scale) as u32).max(1)) } else { whole };
+            let small = if scale < 1.0 { shapes::smaller(&whole, (0, 0, whole.width(), whole.height()), (((size.x * scale) as u32).max(1), ((size.y * scale) as u32).max(1))) } else { whole };
             let _ = send.send(small);
             ctx.request_repaint();
         });
@@ -137,7 +137,7 @@ impl App {
         }
         let (id, card) = (opened.id.clone(), Rect::from_min_size(sheet.min + vec2(EDGE, HEAD), vec2(CARD_WIDE, opened.card)));
         let key = |key| ctx.input_mut(|i| i.consume_key(Default::default(), key));
-        let (left, delete) = (key(Key::ArrowLeft), key(Key::Delete));
+        let (left, delete) = (key(Key::ArrowLeft), deletes(&ctx));
         let how = enter_as(&ctx);
         // With the Tab key somewhere, Enter is for whatever is there.
         let enter = ctx.memory(|m| m.focused()).is_none() && key(Key::Enter);

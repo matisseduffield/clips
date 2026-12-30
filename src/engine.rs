@@ -371,7 +371,7 @@ impl Worker {
                     Raw::Text(text) => New::Text(text),
                     Raw::Styled(text, style) => New::Styled(text, style),
                     Raw::Files(paths) => New::Files(paths),
-                    picture => match shapes::shot(&picture) {
+                    picture => match shapes::shot(picture) {
                         Some(shot) if shot.png.len() > self.rules.lock().unwrap().most_picture => return Ok(()),
                         Some(shot) => New::Picture(shot),
                         // Not a picture anyone could show, so nothing's lost.
@@ -418,7 +418,11 @@ impl Worker {
         let mut all: Vec<(Format, Zeroizing<Vec<u8>>)> = vec![(Format::Ours, Zeroizing::new(vec![1]))];
         let png = {
             let state = self.state.lock().unwrap();
-            let State::Open(keeper) = &*state else { return Ok(()) };
+            let keeper = match &*state {
+                State::Open(keeper) => keeper,
+                // Or whatever is on the clipboard already would be pasted instead.
+                State::Broken(why, _) => return Err(why.to_string()),
+            };
             let clip = keeper.get(id).ok_or("That copy is gone")?;
             match &clip.body {
                 Body::Files(paths) => {
@@ -445,6 +449,7 @@ impl Worker {
             all.push((Format::Png, png));
         }
         let all: Vec<(Format, &[u8])> = all.iter().map(|(format, bytes)| (*format, bytes.as_slice())).collect();
+        self.board.read_first();
         let mut held = self.board.hold().ok_or("Another app is using the clipboard")?;
         if held.put(&all) { Ok(()) } else { Err("Windows wouldn’t take that copy".into()) }
     }

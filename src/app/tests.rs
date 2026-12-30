@@ -71,6 +71,8 @@ impl Screen {
     pub fn start(scale: f32, before: impl FnOnce(&std::path::Path)) -> Self {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let folder = std::env::temp_dir().join(format!("clips-app-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed)));
+        // An earlier run with the same number may have been stopped halfway.
+        let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         before(&folder);
         let ctx = egui::Context::default();
@@ -427,11 +429,27 @@ fn escape_closes_it_once_it_has_the_focus() {
     assert!(s.away());
 }
 
+/// Each screenshot copied before the popup was ever opened used to stay in memory as a picture.
+#[test]
+fn started_with_windows_it_reads_nothing_until_it_is_opened() {
+    let mut s = Screen::empty(1.0);
+    s.app.unseen = true;
+    s.app.stay_away();
+    s.app.keep(|keeper| demo::fill_at(keeper, NOW));
+    s.app.engine.heard.fetch_add(1, Relaxed);
+    s.wait(1.0);
+    assert!(s.app.shown.is_empty() && s.app.textures.is_empty(), "it read copies that nobody is looking at");
+    s.open(false);
+    s.wait(0.5);
+    assert!(!s.app.shown.is_empty() && !s.app.textures.is_empty());
+}
+
 #[test]
 fn started_with_windows_it_stays_away() {
     let mut s = Screen::empty(1.0);
     // As after a quiet start.
-    (s.app.waiting, s.app.unseen) = (true, true);
+    s.app.unseen = true;
+    s.app.stay_away();
     PLACED.set(0);
     s.wait(1.0);
     for event in [Event::Due, Event::Locked, Event::Middle, Event::Closed] {
@@ -483,6 +501,43 @@ fn the_arrows_choose_and_delete_deletes() {
     s.write("a");
     s.key(Key::Delete);
     assert_eq!(s.clips().len(), 15);
+}
+
+#[test]
+fn delete_held_down_only_takes_one() {
+    let down = |s: &mut Screen, pressed| s.frame(vec![E::Key { key: Key::Delete, physical_key: None, pressed, repeat: false, modifiers: Default::default() }]);
+    let mut s = Screen::full(1.0);
+    s.key(Key::ArrowDown);
+    for _ in 0..20 {
+        down(&mut s, true);
+    }
+    down(&mut s, false);
+    s.wait(0.5);
+    assert_eq!((s.clips().len(), s.app.chosen), (14, Some(0)));
+    s.key(Key::Delete);
+    assert_eq!(s.clips().len(), 13);
+    // The same on a copy's own page: the list it goes back to loses nothing.
+    s.key(Key::ArrowRight);
+    s.wait(0.5);
+    assert!(s.app.page == Page::Copy);
+    for _ in 0..20 {
+        down(&mut s, true);
+        s.wait(0.05);
+    }
+    down(&mut s, false);
+    s.wait(0.5);
+    assert_eq!((s.clips().len(), s.app.page), (12, Page::History));
+}
+
+#[test]
+fn delete_is_for_the_letters_that_are_marked() {
+    let mut s = Screen::full(1.0);
+    s.write("e");
+    s.key(Key::ArrowDown);
+    assert_eq!(s.app.chosen, Some(0));
+    s.key_with(Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    s.key(Key::Delete);
+    assert_eq!((s.clips().len(), s.app.search.as_str()), (15, ""));
 }
 
 fn places_of(s: &Screen) -> Vec<Rect> {
@@ -1564,9 +1619,8 @@ fn on_a_small_screen_all_of_the_settings_can_be_reached() {
     let window = Rect::from_min_size(Pos2::ZERO, vec2(settings::SETTINGS.x, 492.0));
     for (section, last) in [(Section::General, "Reset settings"), (Section::History, "Remove extra spaces"), (Section::Privacy, "Skip after Stash"), (Section::About, "Files"), (Section::Privacy, "Skip after Stash")] {
         s.settings(section);
-        for words in ["Quit", "About"] {
-            assert!(window.shrink(14.0).contains(s.at(words)), "{words} is cut off");
-        }
+        assert!(window.shrink(14.0).contains(s.at("About")), "About is cut off");
+        assert!(!s.has("Quit"), "that's in the menu of the icon");
         s.point(pos2(500.0, 300.0));
         for _ in 0..10 {
             s.wheel(-1.0);
@@ -2258,4 +2312,134 @@ fn a_new_version_gets_the_files_and_the_keys() {
     assert!(s.has(FIRST_LINE), "{:?}", s.words());
     s.app.picked = Some("one".into());
     assert!(!s.app.is_free());
+}
+
+/// Saving takes a moment, so the popup doesn't wait for it when its icon was somewhere else than before.
+#[test]
+fn a_new_place_is_only_saved_once_it_has_closed() {
+    let mut s = Screen::full(1.0);
+    let path = s.folder.join("settings.json");
+    s.app.close();
+    s.wait(1.0);
+    assert!(s.app.closed && !s.app.elsewhere);
+    // No icon was pressed in a test, so it's nowhere now.
+    s.app.prefs.anchor = Some((1, 2));
+    s.app.keep_prefs();
+    let before = std::fs::read(&path).unwrap();
+    s.open(false);
+    assert!(s.app.elsewhere && std::fs::read(&path).unwrap() == before, "it's open and nothing was written");
+    s.app.close();
+    s.wait(1.0);
+    assert!(s.app.closed && !s.app.elsewhere);
+    assert_eq!(Prefs::load(&s.folder).anchor, None);
+}
+
+#[test]
+fn a_shaking_table_does_not_take_what_the_arrows_are_on() {
+    let mut s = Screen::full(1.0);
+    s.point(row(4, 100.0));
+    s.open_by_keys();
+    s.point(row(4, 100.0));
+    s.key(Key::ArrowDown);
+    s.key(Key::ArrowDown);
+    for far in [1.0, -2.0, 3.0, 0.0] {
+        s.point(row(4, 100.0 + far));
+        assert_eq!(s.app.chosen, Some(2));
+    }
+    s.point(row(4, 110.0));
+    assert_eq!(s.app.chosen, None, "now it's the mouse");
+    // From the next arrow on it starts anew.
+    s.key(Key::ArrowDown);
+    s.point(row(4, 112.0));
+    assert_eq!(s.app.chosen, Some(0));
+}
+
+#[test]
+fn a_copy_that_comes_right_after_the_keys_is_the_one_enter_pastes() {
+    let mut s = Screen::full(1.0);
+    // Other tests count what's pasted.
+    s.app.paste = |_| {};
+    let add = |s: &Screen, words: &str| s.app.keep(|keeper| keeper.add(New::Text(words.into()), demo::source("Notes"), NOW).map(drop)).unwrap().unwrap();
+    s.open_by_keys();
+    s.app.since = Instant::now();
+    add(&s, "Copied just before");
+    s.frame(Vec::new());
+    assert_eq!(s.app.chosen, Some(0));
+    // Later it's one nobody asked for, and the light stays where it was.
+    s.app.since = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+    add(&s, "Copied by itself");
+    s.frame(Vec::new());
+    assert_eq!(s.app.chosen, Some(1));
+    s.key(Key::Enter);
+    assert_eq!(s.put(), "Copied just before");
+}
+
+#[test]
+fn page_keys_home_and_end_go_through_the_list() {
+    let mut s = Screen::full(1.0);
+    let last = s.app.shown.len() - 1;
+    let seen = |s: &Screen| {
+        let place = places_of(s)[s.app.chosen.unwrap()];
+        place.top() >= s.app.scroll - 0.5 && place.bottom() <= s.app.scroll + s.app.high + 0.5
+    };
+    s.key(Key::End);
+    assert!(s.app.chosen == Some(last) && seen(&s));
+    s.key(Key::Home);
+    assert!(s.app.chosen == Some(0) && seen(&s) && s.app.scroll == 0.0);
+    let mut at = 0;
+    while at < last {
+        s.key(Key::PageDown);
+        let now = s.app.chosen.unwrap();
+        assert!(now > at && seen(&s), "from {at} to {now}");
+        at = now;
+    }
+    s.key(Key::PageDown);
+    assert_eq!(s.app.chosen, Some(last));
+    while at > 0 {
+        s.key(Key::PageUp);
+        let now = s.app.chosen.unwrap();
+        assert!(now < at && seen(&s), "from {at} to {now}");
+        at = now;
+    }
+    // With something typed they're for the letters.
+    s.write("lemon");
+    s.key(Key::ArrowDown);
+    s.key(Key::End);
+    s.write("x");
+    assert_eq!(*s.app.search, *"lemonx");
+    // Side by side, an image alone in the last row is under both.
+    assert_eq!([(2, 4), (3, 4), (1, 4), (4, 4), (2, 3), (3, 3)].map(|(at, last)| history::below(at, last, 2)), [4, 4, 3, 4, 2, 3]);
+}
+
+/// Pasting would put in whatever was on the clipboard before.
+#[test]
+fn nothing_is_pasted_if_the_history_was_let_go() {
+    static PASTES: AtomicUsize = AtomicUsize::new(0);
+    static TOLD: AtomicUsize = AtomicUsize::new(0);
+    let mut s = Screen::full(1.0);
+    s.app.tell = |_, _| {
+        TOLD.fetch_add(1, Relaxed);
+    };
+    s.app.paste = |_| {
+        PASTES.fetch_add(1, Relaxed);
+    };
+    s.open_by_keys();
+    let id = s.app.shown[0].id.clone();
+    s.app.engine.let_go();
+    s.app.take(id, As::Copied);
+    s.done.recv_timeout(Duration::from_secs(20)).unwrap();
+    s.app.speak();
+    assert_eq!((PASTES.load(Relaxed), TOLD.load(Relaxed)), (0, 1));
+}
+
+/// With the screen off nothing is drawn, so the fade never comes to its end. Windows' own timer hides the window then.
+#[test]
+fn a_popup_that_went_without_its_fade_keeps_nothing_either() {
+    let mut s = Screen::full(1.0);
+    s.app.close();
+    assert!(s.app.leaving && !s.app.shown.is_empty());
+    s.app.visible = |_| false;
+    s.tell.send(Event::Closed).unwrap();
+    s.app.take_events(&s.ctx.clone());
+    assert!(s.away() && !s.app.leaving && s.app.textures.is_empty());
 }

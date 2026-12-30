@@ -63,6 +63,9 @@ pub trait Held {
 pub trait Board: Send {
     /// None if another program is using it.
     fn hold(&mut self) -> Option<Box<dyn Held + '_>>;
+
+    /// Before something of this program's own goes on it: what was copied a moment ago may not have been read yet, and would be lost.
+    fn read_first(&mut self) {}
 }
 
 #[derive(Debug, PartialEq)]
@@ -220,9 +223,10 @@ impl Around {
 /// How many milliseconds to wait when another program is using the clipboard, after so many looks and this long after the copy. None
 /// if it's been too long.
 pub fn wait(tries: u32, gone: u64) -> Option<u32> {
-    match tries {
-        0..5 => Some(150),
-        _ => (gone < 30_000).then_some(1000),
+    // Soon at first: whoever copies and opens Clips right away wants to see it there.
+    match [30, 60, 110, 200, 350].get(tries as usize) {
+        Some(short) => Some(*short),
+        None => (gone < 30_000).then_some(1000),
     }
 }
 

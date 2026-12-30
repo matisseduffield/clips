@@ -199,7 +199,7 @@ impl App {
             (Section::General, 55.0, Icon::Sliders, GREY, "General"),
             (Section::History, 91.0, Icon::Clock, BLUE, "History"),
             (Section::Privacy, 127.0, Icon::Lock, LEAF, "Privacy"),
-            (Section::About, side.bottom() - 80.0, Icon::Info, GREY, "About"),
+            (Section::About, side.bottom() - 44.0, Icon::Info, GREY, "About"),
         ] {
             let rect = place(top);
             let answer = press(ui, rect, Id::unique(("section", section)), words);
@@ -218,17 +218,6 @@ impl App {
                 self.settings = Some(Settings { section, ignored: false, ask: None });
                 self.turn_page(&ctx);
             }
-        }
-        let rect = place(side.bottom() - 44.0);
-        let answer = press(ui, rect, Id::unique("quit"), "Quit Clips");
-        let lit = near(&ctx, &answer);
-        glow(painter, rect, 9, white(12), lit);
-        focused(painter, rect, 9.0, &answer);
-        let ink = QUIET.lerp_to_gamma(TEXT, lit);
-        draw(painter, rect.left_center() + vec2(20.0, 0.0), Icon::Power, 15.0, 1.5, ink);
-        write(painter, rect.left_center() + vec2(41.0, 0.0), "Quit", medium(14.0), 90.0, ink);
-        if answer.clicked() {
-            self.quit();
         }
     }
 

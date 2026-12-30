@@ -24,6 +24,8 @@ A copy that someone may be waiting for, but that was left alone, is mentioned on
 
 The clipboard is opened with a window of Clips named as the one that has it, so that nothing else opens it at the same moment. Up to 0.3.2 a copy was lost now and then when something else read the clipboard just then. Inside Clips it's one at a time (`Hold` in `src/win.rs`).
 
+A copy is looked at a moment after Windows tells of it, and again a few times if someone else has the clipboard. If a pick is pasted before that, the copy would be written over unread. So whatever is new on the clipboard is read first, for up to 0.6 seconds, by the same rules as always (`read_first` in `src/board.rs` and `src/win.rs`).
+
 ## Limits
 
 500 copies and 30 days unless something else is chosen, 8 MB of text, 256 MB of images. Pinned copies stay. Nothing goes because of its age until the clock has been steady for ten minutes, as a PC may start with a wrong one (`src/clock.rs`). A damaged history is put aside, never written over. Nor are the settings: if something holds on to their file at the start, nothing is kept and nothing goes until they've been read, which is tried every five seconds (`read_again` in `src/app.rs`). A history that something holds on to, or whose key Windows won't open yet, is tried again as well: after five seconds, then less and less often, and whenever something is copied or the popup opens (`open_late` in `src/engine.rs`).
@@ -56,13 +58,27 @@ A taskbar that replaces Windows' own, such as Smooth, may start after Clips. The
 
 It stands on the bar, over where its icon was clicked. The screen says where its bar is, not the click: a taskbar such as Smooth can show icons in a window of its own, anywhere on the screen, and up to 0.2.3 the popup then opened there, and again every time after that. With no icon known it opens above the end of the bar.
 
-Windows + V opens it where someone is typing: 8 px over the line, its words starting right at the text cursor, or under the line if there's too little room over it and more below (`at_line` in `popup/src/platform.rs`). If nobody is typing, or the program won't say where, it's over the icon as with a click. "Open at" in the settings can also say Taskbar or Mouse. The newest copy is chosen already, so Enter pastes it, as in Windows' own list.
+Windows + V opens it where someone is typing: 8 px over the line, its words starting right at the text cursor, or under the line if there's too little room over it and more below (`at_line` in `popup/src/platform.rs`). If nobody is typing, or the program won't say where, it's over the icon as with a click. "Open at" in the settings can also say Taskbar or Mouse. The newest copy is chosen already, so Enter pastes it, as in Windows' own list. One that was copied the moment before, and only gets there in the first second, takes its place. Once the arrows were used the light stays on the same copy, whatever comes. The mouse puts it out after 6 px, not sooner, as a table shakes while someone types. Page Up, Page Down, Home and End go through the list too, the last two while nothing is typed. Delete held down only takes one copy, and with letters marked in the search box it's for those.
 
 `src/caret.rs` asks for the place, never for what's written there, and only when the keys are pressed. First the question that magnifiers ask, which Windows answers for ordinary programs and browsers for themselves, then Windows' own knowledge of the cursor it draws, then the question that screen readers ask, for Windows' newer apps and the terminal. Browsers and apps made of one never get that last one: it makes them keep a second copy of every page from then on. Nobody is waited for longer than 0.2 s. `cargo run --example caret -- 30` says for 30 seconds what the program in front answers.
 
 With the focus it goes when that's lost. Windows doesn't always give it the focus, and until it does, it's looked at 33 times a second whether someone clicks beside it or another program comes to the front (`Watch` in `popup/src/platform.rs`). That stops as soon as it has the focus or is closed, so nothing runs while it's closed.
 
 To replace the program without the popup opening, start it with `--minimized`.
+
+## Quick and light
+
+What a screen is copied as, four bytes a dot, is read by Clips itself (`usual` in `src/shapes.rs`); every other kind goes to the decoder, and so does anything that doesn't look right. Making pictures small is `smaller` there. Both give the same dots as the library to the last bit, which their tests check on thousands of made-up ones, so a picture kept by an older version is still known when it's copied again.
+
+Searching looks through text without accents as it is, and only writes the rest out in plain letters first (`Searched` in `src/win.rs`). What Windows makes of the letters of European languages is asked for once.
+
+Fonts that Windows lends for emoji and other scripts are used where they are, not read into memory (`Mapped` in `popup/src/look.rs`).
+
+The window is drawn with Direct3D 11 (`popup/src/run.rs` and `d3d.rs`), and the graphics card is let go of 20 seconds after it closed. OpenGL's driver would keep some 50 MB for as long as the program runs. Everything that comes from other people is built for size, except what draws, locks and reads pictures (`Cargo.toml`).
+
+Until the popup is opened, nothing is read or drawn for it, whatever gets copied (`stay_away` in `src/app.rs`). Up to 0.5.1 every screenshot copied before the first opening stayed in memory as a small picture.
+
+Where the icon was pressed is saved once the popup has closed (`elsewhere` in `src/app.rs`), as a checked save takes 10 to 15 ms.
 
 ## Movement and sounds
 
@@ -78,7 +94,7 @@ Closed with Windows + V, Escape or a pick, the popup hands the keyboard back at 
 
 ## "Close window"
 
-The bar and Alt + F4 can ask the settings and the popup to close. The window library then ends the program unless it's told not to, so `asked_to_close` in `src/app.rs` only puts the window away. Quit is in the menu and the settings.
+The bar and Alt + F4 can ask the settings and the popup to close. The window library then ends the program unless it's told not to, so `asked_to_close` in `src/app.rs` only puts the window away. Quit is in the menu of the icon, and only there.
 
 ## Windows + V over Clips itself
 
