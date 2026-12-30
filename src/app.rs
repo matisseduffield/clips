@@ -38,6 +38,8 @@ mod pages;
 mod parts;
 mod settings;
 #[cfg(test)]
+mod monkey;
+#[cfg(test)]
 mod pictures;
 #[cfg(test)]
 mod tests;
@@ -464,7 +466,7 @@ impl App {
         let Some(until) = self.prefs.until.filter(|_| self.prefs.paused) else { return };
         match until.saturating_sub((self.clock)()) {
             0 => self.pause(false),
-            left => platform::wake_in((left * 1000).min(3_600_000) as u32),
+            left => platform::wake_in((left.min(3600) * 1000) as u32),
         }
     }
 
@@ -545,6 +547,10 @@ impl App {
     fn quit(&mut self) {
         self.window.hide();
         self.keep_place();
+        #[cfg(test)]
+        if monkey::STAYS.load(Relaxed) {
+            return self.close();
+        }
         platform::leave();
     }
 

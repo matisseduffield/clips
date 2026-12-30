@@ -42,6 +42,8 @@ fn main() {
     }
     if !demo {
         platform::follow_move();
+        // What another program copied can be pasted into the search box.
+        popup::run::share_clipboard();
     }
     let look = egui::ViewportBuilder::default()
         .with_title(title)

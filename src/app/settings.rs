@@ -124,7 +124,7 @@ impl App {
     }
 
     /// After any of the switches and choices: saved, and used from now on.
-    fn changed(&mut self) {
+    pub(super) fn changed(&mut self) {
         self.sound(Sound::Switch);
         self.keep_prefs();
         self.engine.follow(&self.prefs);
@@ -385,7 +385,7 @@ impl App {
     }
 
     /// What's over the limits goes now, and the next time is worked out again.
-    fn tidy(&mut self) {
+    pub(super) fn tidy(&mut self) {
         let now = (self.clock)();
         self.attempt(|keeper| keeper.tidy(now).map(drop));
         self.engine.ask(Job::Tidy);

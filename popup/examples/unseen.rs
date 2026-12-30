@@ -3,7 +3,7 @@
 #[cfg(windows)]
 mod only {
     use eframe::egui::TexturesDelta;
-    use popup::d3d::{Album, Drawer};
+    use popup::d3d::{Album, Card, Drawer};
     use std::{thread::sleep, time::Duration};
     use windows_sys::{Win32::{Foundation::HWND, Graphics::{Dwm::*, Gdi::*}, UI::WindowsAndMessaging::*}, w};
 
@@ -47,7 +47,7 @@ mod only {
                         ShowWindow(window, SW_SHOWNOACTIVATE);
                     }
                     wait(60);
-                    let mut drawer = Drawer::new(Some(window as isize), SIZE).expect("a graphics card");
+                    let mut drawer = Drawer::with(Card::find().expect("a graphics card"), Some(window as isize), SIZE).expect("a graphics card");
                     let mut said = Vec::new();
                     // Twice, as the first one after it was made may be another matter.
                     for _ in 0..2 {

@@ -400,6 +400,13 @@ impl App {
         // The text cursor stands at the first part of the hint, and is as high as that. So with an empty one in front it keeps off the word.
         let hint = (egui::Atom::custom(egui::IdSalt::new("cursor"), vec2(0.0, 18.0)), egui::RichText::new("Search").font(medium(13.5)).color(QUIET));
         let edit = egui::TextEdit::singleline(&mut self.search).id(search_box()).frame(egui::Frame::NONE).font(medium(13.5)).hint_text(hint).align(egui::Align2::LEFT_CENTER).char_limit(200);
+        // Whatever's typed goes here, unless the Tab key went somewhere else. Asked before it's drawn, so that it also gets what was typed
+        // while the popup was only just opening.
+        ui.memory_mut(|m| {
+            if m.focused().is_none() {
+                m.request_focus(search_box());
+            }
+        });
         let answer = ui.put(room, edit);
         if answer.changed() {
             self.to_top(ui.ctx());
@@ -409,10 +416,6 @@ impl App {
         if typed && cross(ui, pos2(rect.right() - 18.0, rect.center().y), "Clear search") {
             self.search.zeroize();
             self.to_top(ui.ctx());
-        }
-        // Whatever's typed goes here, unless the Tab key went somewhere else.
-        if ui.ctx().memory(|m| m.focused()).is_none() {
-            answer.request_focus();
         }
     }
 

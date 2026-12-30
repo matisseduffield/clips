@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "clips"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "chacha20poly1305",
  "eframe",

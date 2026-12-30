@@ -4,15 +4,17 @@
 //! Everything else is eframe's: the app is an `eframe::App` as before. While the window is hidden both `logic` and `ui` run now and then,
 //! and only the drawing is left out: it's in `ui` that apps finish closing, or bring up a window of their own. Minimised, only `logic` runs.
 
-use crate::d3d::{Album, Drawer, SIDE};
+use crate::{clip, d3d::{Album, Card, Drawer, SIDE}};
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo, epaint::textures::TexturesDelta};
 use egui_winit::{
     ActionRequested, State,
     accesskit_winit,
     winit::{
         application::ApplicationHandler,
-        event::{StartCause, WindowEvent},
+        dpi::PhysicalPosition,
+        event::{KeyEvent, StartCause, WindowEvent},
         event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+        keyboard::{Key, KeyCode, PhysicalKey},
         raw_window_handle::{HasWindowHandle, RawWindowHandle},
         window::{Window, WindowId},
     },
@@ -25,7 +27,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows_sys::Win32::{Foundation::HWND, Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow}, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
+use windows_sys::Win32::{Foundation::{HWND, POINT, RECT}, Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT}, WindowsAndMessaging::*}};
 
 /// How long the graphics card is kept after the window went away. Whoever comes back within that doesn't wait for it.
 const KEEP: Duration = Duration::from_secs(20);
@@ -47,6 +49,8 @@ pub(crate) enum Event {
     Again(Instant, u64, bool),
     /// The window will most likely be opened in a moment.
     Soon,
+    /// It was held back, and may go on.
+    Go,
     Reader(accesskit_winit::Event),
 }
 
@@ -61,6 +65,22 @@ static LOOP: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
 /// The graphics card has been let go.
 static RESTS: AtomicBool = AtomicBool::new(true);
 
+/// Text goes to and from other programs. Otherwise only what was copied in the app itself can be pasted there.
+static SHARES: AtomicBool = AtomicBool::new(false);
+
+/// Lets boxes take what was copied in another program, and hands them what's copied here. Not for an app whose copies are secret: they
+/// have to be marked as such, and cleared again.
+pub fn share_clipboard() {
+    SHARES.store(true, Relaxed);
+}
+
+/// Whether this key may be the one that pastes. What egui makes of it, it finds out itself.
+fn pastes(key: &KeyEvent) -> bool {
+    let held = |key: u16| unsafe { GetKeyState(i32::from(key)) } < 0;
+    let is = matches!(&key.logical_key, Key::Character(letter) if letter.eq_ignore_ascii_case("v")) || matches!(key.physical_key, PhysicalKey::Code(KeyCode::KeyV | KeyCode::Insert | KeyCode::Paste));
+    key.state.is_pressed() && is && (held(VK_CONTROL) || held(VK_SHIFT) || key.physical_key == KeyCode::Paste)
+}
+
 /// The window's handle, or nought while there's none.
 pub(crate) fn window() -> isize {
     WINDOW.load(Relaxed)
@@ -73,6 +93,17 @@ pub fn soon() {
         && let Some(it) = LOOP.get()
     {
         let _ = it.send_event(Event::Soon);
+    }
+}
+
+static HOLD: AtomicBool = AtomicBool::new(false);
+
+/// The app doesn't run while this is on. Whoever brings the window to the front waits for the window's thread, and meanwhile keys still
+/// go to the program before it.
+pub fn hold(on: bool) {
+    HOLD.store(on, Relaxed);
+    if !on && let Some(it) = LOOP.get() {
+        let _ = it.send_event(Event::Go);
     }
 }
 
@@ -96,6 +127,8 @@ struct App {
     waiting: egui::RawInput,
     album: Album,
     drawer: Option<Drawer>,
+    /// Being looked for on the side.
+    card: Option<std::thread::JoinHandle<windows::core::Result<Card>>>,
     delta: TexturesDelta,
     /// Since when nobody has seen it.
     hidden: Option<Instant>,
@@ -135,6 +168,14 @@ pub fn window_of(look: ViewportBuilder, make: impl FnOnce(&eframe::CreationConte
     let mut runner = Runner { look, make: Some(Box::new(make)), app: None, next: None, missed: None, wrong: None };
     it.run_app(&mut runner).map_err(|e| e.to_string())?;
     runner.wrong.map_or(Ok(()), Err)
+}
+
+/// Where the pointer is in the window, if it's over it.
+fn pointer() -> Option<PhysicalPosition<f64>> {
+    let window = window() as HWND;
+    let (mut at, mut size) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+    let known = unsafe { GetCursorPos(&mut at) != 0 && ScreenToClient(window, &mut at) != 0 && GetClientRect(window, &mut size) != 0 };
+    (known && (0..size.right).contains(&at.x) && (0..size.bottom).contains(&at.y)).then(|| PhysicalPosition::new(at.x.into(), at.y.into()))
 }
 
 /// The pictures in the program's own file, sharp in every size.
@@ -198,6 +239,7 @@ impl App {
             waiting: Default::default(),
             album: Album::default(),
             drawer: None,
+            card: None,
             delta: Default::default(),
             hidden: None,
             away: true,
@@ -232,7 +274,8 @@ impl App {
     fn ready(&mut self) -> Result<(), String> {
         if self.drawer.is_none() {
             let size = self.window.inner_size();
-            self.drawer = Some(Drawer::new(Some(window()), size.into()).map_err(|e| e.to_string())?);
+            let card = self.card.take().and_then(|card| card.join().ok()).unwrap_or_else(Card::find);
+            self.drawer = Some(card.and_then(|card| Drawer::with(card, Some(window()), size.into())).map_err(|e| e.to_string())?);
             RESTS.store(false, Relaxed);
         }
         Ok(())
@@ -240,7 +283,7 @@ impl App {
 
     /// Lets go of the graphics card. The pictures are kept.
     fn rest(&mut self) {
-        self.drawer = None;
+        (self.drawer, self.card) = (None, None);
         self.hidden = None;
         (self.lost, self.dark) = (None, false);
         RESTS.store(true, Relaxed);
@@ -258,6 +301,13 @@ impl App {
         all
     }
 
+    /// Takes over what's on Windows' clipboard, just before it's pasted.
+    fn look_what_was_copied(&mut self) {
+        if SHARES.load(Relaxed) {
+            self.input.set_clipboard_text(clip::read().unwrap_or_default());
+        }
+    }
+
     /// `closing` is whether the window was asked to close, which the app may call off.
     fn obey(&mut self, commands: Vec<ViewportCommand>, closing: bool) {
         self.over |= closing && !commands.contains(&ViewportCommand::CancelClose);
@@ -266,10 +316,13 @@ impl App {
             let event = match asked {
                 ActionRequested::Cut => egui::Event::Cut,
                 ActionRequested::Copy => egui::Event::Copy,
-                ActionRequested::Paste => match self.input.clipboard_text().map(|text| text.replace("\r\n", "\n")).filter(|text| !text.is_empty()) {
-                    Some(text) => egui::Event::Paste(text),
-                    None => continue,
-                },
+                ActionRequested::Paste => {
+                    self.look_what_was_copied();
+                    match self.input.clipboard_text().map(|text| text.replace("\r\n", "\n")).filter(|text| !text.is_empty()) {
+                        Some(text) => egui::Event::Paste(text),
+                        None => continue,
+                    }
+                }
                 // No app here asks for these.
                 ActionRequested::Screenshot(_) | ActionRequested::PaintWhileHidden => continue,
             };
@@ -321,6 +374,13 @@ impl App {
         self.app.output_hook(&self.ctx, &mut out);
         self.delta.append(out.textures_delta);
         self.info.events.clear();
+        for command in &out.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command
+                && SHARES.load(Relaxed)
+            {
+                clip::write(text);
+            }
+        }
         self.input.handle_platform_output_with_event_loop(&self.window, it, out.platform_output);
         if !drawn {
             self.ran_unseen();
@@ -357,6 +417,11 @@ impl App {
 impl Runner {
     fn frame(&mut self, it: &ActiveEventLoop) {
         let Some(app) = &mut self.app else { return };
+        if HOLD.load(Relaxed) {
+            // It's told when it can go on.
+            self.next = Some(Instant::now());
+            return;
+        }
         if app.window.is_minimized() == Some(true) {
             app.think(it);
         } else if let Err(why) = app.draw(it, app.seen()) {
@@ -386,6 +451,9 @@ impl Runner {
         if self.app.as_ref().is_none_or(|app| app.over) || self.wrong.is_some() {
             return;
         }
+        if HOLD.load(Relaxed) {
+            return it.set_control_flow(ControlFlow::Wait);
+        }
         let now = Instant::now();
         let mut ran = false;
         if self.next.is_some_and(|next| next <= now) {
@@ -407,7 +475,7 @@ impl Runner {
         }
         let mut rests = None;
         if let Some(app) = &mut self.app
-            && app.drawer.is_some()
+            && (app.drawer.is_some() || app.card.is_some())
         {
             if app.seen() {
                 app.hidden = None;
@@ -506,10 +574,15 @@ impl Runner {
                 }
             }
             Event::Soon => {
-                // If it can't, that's said when there's something to draw.
-                let _ = app.ready();
+                // On the side, as it takes a while and the window may be wanted meanwhile. If it can't, that's said when there's something
+                // to draw.
+                if app.drawer.is_none() && app.card.is_none() {
+                    app.card = std::thread::Builder::new().spawn(Card::find).ok();
+                    RESTS.store(app.card.is_none(), Relaxed);
+                }
                 app.hidden = Some(Instant::now());
             }
+            Event::Go => {}
             Event::Reader(event) => match event.window_event {
                 accesskit_winit::WindowEvent::InitialTreeRequested => {
                     app.ctx.enable_accesskit();
@@ -538,6 +611,16 @@ impl Runner {
             }
             _ => {}
         }
+        // Windows only says where the pointer is once it moves. Whoever has it resting where the window comes up can press as well.
+        if let WindowEvent::MouseInput { device_id, .. } | WindowEvent::MouseWheel { device_id, .. } = event
+            && app.ctx.input(|i| i.pointer.latest_pos().is_none())
+            && let Some(position) = pointer()
+        {
+            let _ = app.input.on_window_event(&app.window, &WindowEvent::CursorMoved { device_id, position });
+        }
+        if matches!(&event, WindowEvent::KeyboardInput { event, .. } if pastes(event)) {
+            app.look_what_was_copied();
+        }
         let answer = app.input.on_window_event(&app.window, &event);
         if !answer.repaint {
             return;
@@ -564,6 +647,10 @@ mod tests {
     static AFTER: AtomicU32 = AtomicU32::new(0);
     static HELD: AtomicBool = AtomicBool::new(false);
     static OLD: AtomicIsize = AtomicIsize::new(0);
+    /// `WM_MOUSELEAVE`, which is kept with parts that nothing here needs.
+    const LEAVES: u32 = 0x2A3;
+    static PRESSED: AtomicU32 = AtomicU32::new(0);
+    static TURNED: AtomicU32 = AtomicU32::new(0);
 
     /// What Windows does while a window is dragged by its title: it handles the messages itself, and doesn't come back until it's let go.
     unsafe extern "system" fn dragged(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -604,11 +691,17 @@ mod tests {
                 AFTER.fetch_add(1, Relaxed);
             }
             ui.label("Saved");
+            let all = ui.ctx().content_rect();
+            ui.input(|i| {
+                PRESSED.fetch_add(u32::from(i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| all.contains(at))), Relaxed);
+                TURNED.fetch_add(u32::from(i.smooth_scroll_delta().y != 0.0 && i.pointer.latest_pos().is_some()), Relaxed);
+            });
         }
     }
 
     #[test]
     fn a_hidden_app_brings_up_its_own_window_and_goes_on_while_its_dragged() {
+        let _alone = crate::taskbar::SHOWING.lock();
         let until = |what: &dyn Fn() -> bool| (0..300).any(|_| what() || { sleep(Duration::from_millis(10)); false });
         let look = ViewportBuilder::default().with_active(false).with_decorations(false).with_taskbar(false).with_position([-10_000.0, -10_000.0]).with_inner_size([120.0, 80.0]);
         let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -630,9 +723,42 @@ mod tests {
                     ctx.request_repaint();
                     went.push(("it goes on once it's hidden", until(&|| AFTER.load(Relaxed) > 0)));
                 }
+                (LAID.store(false, Relaxed), SEEN.store(0, Relaxed));
                 CARD.store(true, Relaxed);
                 ctx.request_repaint();
-                went.push(("it comes to be dragged", until(&|| SEEN.load(Relaxed) > 0)));
+                went.push(("it comes to be dragged", until(&|| LAID.load(Relaxed)) && until(&|| SEEN.load(Relaxed) > 0)));
+                // The pointer rests where the window comes up, and nobody has moved it since.
+                unsafe {
+                    // The window may still be going where the app put it.
+                    went.push(("it's under the pointer", until(&|| {
+                        let mut at = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut at);
+                        SetWindowPos(window() as HWND, HWND_TOPMOST, at.x - 60, at.y - 40, 120, 80, SWP_NOACTIVATE);
+                        sleep(Duration::from_millis(300));
+                        pointer().is_some()
+                    })));
+                    for (what, message, w) in [("a press counts", WM_LBUTTONDOWN, 1), ("the wheel counts", WM_MOUSEWHEEL, 120 << 16)] {
+                        PostMessageW(window() as HWND, LEAVES, 0, 0);
+                        sleep(Duration::from_millis(100));
+                        PostMessageW(window() as HWND, message, w, 0);
+                        let count = if w == 1 { &PRESSED } else { &TURNED };
+                        went.push((what, until(&|| count.load(Relaxed) > 0)));
+                        PostMessageW(window() as HWND, WM_LBUTTONUP, 0, 0);
+                        sleep(Duration::from_millis(100));
+                    }
+                }
+                // Held back, neither the app nor a new size has it run, and the window's thread answers at once.
+                hold(true);
+                sleep(Duration::from_millis(100));
+                let before = SEEN.load(Relaxed);
+                ctx.request_repaint();
+                let asked = Instant::now();
+                unsafe { SetWindowPos(window() as HWND, HWND_TOPMOST, 40, 40, 130, 90, SWP_NOACTIVATE) };
+                let quick = asked.elapsed() < Duration::from_millis(100);
+                sleep(Duration::from_millis(200));
+                went.push(("it waits while it's held back", quick && SEEN.load(Relaxed) == before));
+                hold(false);
+                went.push(("and goes on after", until(&|| SEEN.load(Relaxed) > before)));
                 // Under Wine a window that's just been shown or hidden may handle messages by itself for two seconds.
                 sleep(Duration::from_millis(2500));
                 unsafe {
@@ -650,8 +776,10 @@ mod tests {
             });
             Box::new(Hidden)
         });
+        // Winit leaves it to the end of the program, and another test looks for windows.
+        unsafe { ShowWindow(window() as HWND, SW_HIDE) };
         assert_eq!(over, Ok(()));
         let went = said.lock().unwrap();
-        assert!(went.len() == 9 && went.iter().all(|(_, well)| *well), "{went:?}");
+        assert!(went.len() == 14 && went.iter().all(|(_, well)| *well), "{went:?}");
     }
 }

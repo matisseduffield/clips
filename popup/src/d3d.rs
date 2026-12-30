@@ -121,7 +121,7 @@ impl Room {
 }
 
 #[derive(Clone)]
-struct Card {
+pub struct Card {
     device: ID3D11Device,
     does: ID3D11DeviceContext,
 }
@@ -151,7 +151,7 @@ fn made<T>(what: Option<T>) -> Result<T> {
 
 impl Card {
     /// The one Windows prefers. If there's none, or its driver is broken, Windows draws by itself.
-    fn find() -> Result<Self> {
+    pub fn find() -> Result<Self> {
         let mut last = windows::Win32::Foundation::E_FAIL.into();
         for kind in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
             // The driver would otherwise have threads of its own, to be quicker with far more than there is here.
@@ -170,8 +170,7 @@ impl Card {
 
 impl Drawer {
     /// Without a window it draws on paper that only `read` sees.
-    pub fn new(window: Option<isize>, size: [u32; 2]) -> Result<Self> {
-        let card = Card::find()?;
+    pub fn with(card: Card, window: Option<isize>, size: [u32; 2]) -> Result<Self> {
         unsafe {
             let (mut corner, mut fill, mut layout, mut blend, mut raster, mut screen) = (None, None, None, None, None, None);
             card.device.CreateVertexShader(CORNER, None, Some(&mut corner))?;
@@ -470,7 +469,7 @@ mod tests {
             drawer.draw([200, 100], 1.0, [0.0; 4], &ctx.tessellate(out.shapes, 1.0), album, delta).unwrap();
             drawer.read().unwrap()
         };
-        let mut drawer = Drawer::new(None, [200, 100]).unwrap();
+        let mut drawer = Drawer::with(Card::find().unwrap(), None, [200, 100]).unwrap();
         frame(&mut album, &mut delta, &mut drawer);
         let before = frame(&mut album, &mut delta, &mut drawer);
         assert_eq!(dot(&before, 0, 0), [0; 4], "what isn't drawn on stays clear");
@@ -481,7 +480,7 @@ mod tests {
         assert!((10..70).any(|x| dot(&before, x, 80)[3] > 200), "letters are there");
 
         drop(drawer);
-        let mut drawer = Drawer::new(None, [200, 100]).unwrap();
+        let mut drawer = Drawer::with(Card::find().unwrap(), None, [200, 100]).unwrap();
         assert!(frame(&mut album, &mut delta, &mut drawer) == before);
         // A picture that's dropped while nothing is drawn goes at once.
         let many = album.0.len();
@@ -504,7 +503,7 @@ mod tests {
             });
             let (mut album, mut delta) = (Album::default(), TexturesDelta::default());
             delta.append(out.textures_delta);
-            let mut drawer = Drawer::new(None, [16, 16]).unwrap();
+            let mut drawer = Drawer::with(Card::find().unwrap(), None, [16, 16]).unwrap();
             drawer.draw([16, 16], 1.0, [0.0; 4], &ctx.tessellate(out.shapes, 1.0), &mut album, &mut delta).unwrap();
             let there = dot(&drawer.read().unwrap(), 5, 5);
             assert!((120..136).contains(&there[0]), "{magnification:?}: {there:?}");

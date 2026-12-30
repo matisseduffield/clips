@@ -543,8 +543,10 @@ impl Window {
         // Before it's shown: the app's thread may draw right away, and if that was all there was to draw, it says the size only once.
         *COMING.lock().unwrap() = Some(Coming { asked: unsafe { GetTickCount64() }, sized: None });
         unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
-        self.place(None);
+        // First of all, or the first letters typed go to the program that was in front: the next line waits until the app's thread is
+        // done with whatever it's doing, and after a rest that's getting the graphics card ready.
         self.front();
+        self.place(None);
         if !later(UNCLOAK, 90) {
             *COMING.lock().unwrap() = None;
             self.cloak(false);
@@ -882,8 +884,14 @@ pub fn left_menu() {
 fn clicked(shell: &Shell, menu: bool) {
     let window = shell.window;
     if SPREAD.load(Relaxed) {
-        window.show(false);
-        return;
+        if !menu {
+            window.show(false);
+            return;
+        }
+        // The menu comes from the same window, so the settings make way for it. Minimised, they'd take it along.
+        window.cloak(true);
+        window.unminimise();
+        window.gather();
     }
     unsafe {
         // The click already took the focus, which closed the popup: that was the whole point of it.
@@ -915,8 +923,17 @@ fn open(shell: &Shell, menu: bool) {
     *BEFORE.lock().unwrap() = None;
     let again = still_there();
     watch();
-    (shell.tell)(Event::Opened { menu, again });
+    first_in_front(shell, again, Event::Opened { menu, again });
+}
+
+/// First of all it has to be in front: what's typed until then goes to the program before it. So the app waits meanwhile, and hears that
+/// it's open before anything that was typed.
+fn first_in_front(shell: &Shell, again: bool, opened: Event) {
+    crate::run::soon();
+    crate::run::hold(true);
     shell.window.show(again);
+    (shell.tell)(opened);
+    crate::run::hold(false);
 }
 
 /// Whether it's still fading away in the place where it's to open. From here on it doesn't go any more.
@@ -958,8 +975,7 @@ fn keyed(shell: &Shell) {
     *SPOT.lock().unwrap() = there;
     let again = still_there();
     watch();
-    (shell.tell)(Event::Keyed { again });
-    window.show(again);
+    first_in_front(shell, again, Event::Keyed { again });
 }
 
 /// Finds the copy that's running already.
@@ -2281,6 +2297,18 @@ mod tests {
             ONCE.store(true, Relaxed);
             PostMessageW(tray_window(), OPEN, 0, 0);
             assert!(go_on(&heard, Event::Shown, 700), "it only says so once");
+
+            // The menu can be had while the settings are open, also minimised.
+            for how in [SW_SHOW, SW_MINIMIZE] {
+                popup.spread();
+                ShowWindow(hwnd, how);
+                go_on(&heard, Event::Shown, 300);
+                PostMessageW(tray_window(), TRAY, 0, WM_RBUTTONUP as LPARAM);
+                assert!(go_on(&heard, Event::Shown, 4000));
+                assert!(popup.visible() && IsIconic(hwnd) == 0 && MENU.load(Relaxed) && !SPREAD.load(Relaxed));
+                popup.hide();
+                HIDDEN_AT.store(0, Relaxed);
+            }
         }
     }
 

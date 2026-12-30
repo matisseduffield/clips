@@ -8,6 +8,8 @@ pub mod notice;
 pub mod paint;
 pub mod platform;
 #[cfg(windows)]
+mod clip;
+#[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
 pub mod run;

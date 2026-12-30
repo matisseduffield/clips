@@ -25,7 +25,7 @@ thread_local! {
 static PASTED: AtomicUsize = AtomicUsize::new(0);
 
 /// Not locked by Windows, as nothing here is worth it.
-struct Open;
+pub struct Open;
 
 impl Guard for Open {
     fn lock(&self, key: &[u8]) -> Result<Vec<u8>, String> {
@@ -42,15 +42,15 @@ pub struct Screen {
     pub tell: mpsc::Sender<Event>,
     pub board: Memory,
     done: mpsc::Receiver<()>,
-    folder: PathBuf,
+    pub folder: PathBuf,
     time: f64,
-    texts: Vec<(String, Rect)>,
+    pub texts: Vec<(String, Rect)>,
     ink: Rect,
     /// Upright lines.
     thin: Vec<Rect>,
-    delay: Duration,
+    pub delay: Duration,
     pub paper: Paper,
-    focused: bool,
+    pub focused: bool,
     /// The window is never bigger than this.
     most: Vec2,
 }
@@ -257,7 +257,7 @@ impl Screen {
         self.texts.iter().map(|(t, _)| t.as_str()).collect()
     }
 
-    fn has(&self, words: &str) -> bool {
+    pub fn has(&self, words: &str) -> bool {
         self.words().iter().any(|text| text.starts_with(words))
     }
 
@@ -2442,4 +2442,18 @@ fn a_popup_that_went_without_its_fade_keeps_nothing_either() {
     s.tell.send(Event::Closed).unwrap();
     s.app.take_events(&s.ctx.clone());
     assert!(s.away() && !s.app.leaving && s.app.textures.is_empty());
+}
+
+#[test]
+fn letters_typed_before_it_is_drawn_are_not_lost() {
+    let mut s = Screen::full(1.0);
+    for keyed in [true, false] {
+        s.key(Key::Escape);
+        s.tell.send(if keyed { Event::Keyed { again: false } } else { Event::Opened { menu: false, again: false } }).unwrap();
+        s.frame(vec![E::Text("light".into())]);
+        s.frame(vec![E::Text("house".into())]);
+        s.tell.send(Event::Shown).unwrap();
+        s.wait(0.5);
+        assert_eq!((s.app.search.as_str(), s.app.shown.len()), ("lighthouse", 3), "opened by keys {keyed}");
+    }
 }

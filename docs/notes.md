@@ -96,6 +96,12 @@ Closed with Windows + V, Escape or a pick, the popup hands the keyboard back at 
 
 The bar and Alt + F4 can ask the settings and the popup to close. The window library then ends the program unless it's told not to, so `asked_to_close` in `src/app.rs` only puts the window away. Quit is in the menu of the icon, and only there.
 
+## What's typed while it opens
+
+After a rest the graphics card takes a moment to get ready. The popup is brought to the front before the app even hears that it's open, and until then the app waits (`first_in_front` in `popup/src/platform.rs`, `hold` in `popup/src/run.rs`): with the app busy, Windows would leave the keyboard with the program before it. The search box asks for it before it's drawn, so that it also gets the letters that arrive with the very first picture (`search_field` in `src/app/history.rs`).
+
+Text from other programs can be pasted into the search box, and what's cut there goes to the clipboard like anywhere else (`share_clipboard` in `popup/src/run.rs`). The demo doesn't have that.
+
 ## Windows + V over Clips itself
 
 The window library asks for keys straight from the keyboard as well. Windows then skips Clips' own listener while a window of Clips is in front, so Windows + V went to Windows, and the release of V got lost. Clips doesn't need those, so `keys_only_once` in `popup/src/platform.rs` gives them back at the start. Over the popup Windows + V closes it, over the settings it opens the history. Pressed again before the popup can be seen, which takes longer on a busy PC, it changes nothing (`on_its_way`): up to 0.5.0 that closed it, and neither press seemed to do anything.
@@ -124,6 +130,10 @@ Pictures of every state, without a window:
     CLIPS_PICTURES=<folder> cargo test --offline pictures -- --ignored
 
 In the moving picture on the page, the app's own code drew its windows, with made-up content. The desktop, pointer and captions were drawn around them, and some waits are shorter than in real life. It isn't a recording of a screen.
+
+## Random use
+
+`src/app/monkey.rs` presses anything in any order while things are copied and time goes by, and starts with settings files full of nonsense. `MONKEYS=500 cargo test monkey -- --nocapture` for a long run, `MONKEY=<start> MONKEYS=1` for one of them again.
 
 ## New versions
 
