@@ -36,7 +36,7 @@ fn main() {
         return;
     }
     let title = if demo { "Clips Demo" } else { NAME };
-    let quietly = std::env::args().any(|arg| arg == "--minimized");
+    let quietly = std::env::args().any(|arg| arg == "--minimized") || popup::store::came_along();
     if !platform::first_instance(quietly) {
         return;
     }

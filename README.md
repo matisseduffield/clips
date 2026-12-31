@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/banner.webp" alt="Clips: everything you've copied, one key away"></p>
 
 <p align="center"><a href="https://github.com/matisseduffield/clips/releases/latest/download/Clips.exe"><img src="docs/download.webp" width="260" alt="Download for Windows"></a><br>
-<sub>One small program. No installer, no account. Online only to look for new versions, if you switch that on.</sub></p>
+<sub>One small program. No installer, no account. Online only to look for new versions, if you say yes to that.</sub></p>
 
 - **Windows + V** opens it right where you're typing. Type to search, press Enter to paste, bold and links included, or **Shift + Enter** for plain text. Right-click a copy to see all of it.
 - **Text, links, colours, pictures and files,** each on its own if you like, with room for up to 20 GB of pictures.

@@ -521,11 +521,15 @@ pub fn been_on() -> Duration {
 }
 
 /// A key that Windows itself forgets when someone signs out, restarts or shuts down. How long the PC has been on doesn't tell: shut down
-/// the usual way, Windows only sleeps, and goes on counting.
+/// the usual way, Windows only sleeps, and goes on counting. A copy from the Store only has a registry of its own, and what's in there may
+/// stay. So for that one it's a word on the list that Windows keeps for whoever is signed in, and drops when they sign out.
 pub struct Session(pub &'static str);
 
 impl crate::engine::Session for Session {
     fn is_new(&self) -> bool {
+        if popup::store::from_store() {
+            return unsafe { GlobalFindAtomW(wide(self.0).as_ptr()) == 0 && GetLastError() == ERROR_FILE_NOT_FOUND };
+        }
         let mut key = ptr::null_mut();
         let there = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(self.0).as_ptr(), 0, KEY_READ, &mut key) };
         if there == 0 {
@@ -536,6 +540,13 @@ impl crate::engine::Session for Session {
     }
 
     fn seen(&self) {
+        if popup::store::from_store() {
+            let word = wide(self.0);
+            if unsafe { GlobalFindAtomW(word.as_ptr()) } == 0 {
+                unsafe { GlobalAddAtomW(word.as_ptr()) };
+            }
+            return;
+        }
         let mut key = ptr::null_mut();
         let made = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, wide(self.0).as_ptr(), 0, ptr::null(), REG_OPTION_VOLATILE, KEY_READ, ptr::null(), &mut key, ptr::null_mut()) };
         if made == 0 {

@@ -258,6 +258,7 @@ impl App {
             motion::settle(false);
             app.free = platform::free_height();
             app.begin(&cc.egui_ctx, Page::History);
+            app.asks_again(&cc.egui_ctx);
             app.unseen = false;
             motion::jump(&cc.egui_ctx, opening(), 0.0);
             // Windows may have given the focus to nobody.
@@ -565,6 +566,16 @@ impl App {
         platform::leave();
     }
 
+    /// Whether the card that asks about new versions is there this time.
+    fn asks_again(&self, ctx: &egui::Context) {
+        notice::opened(ctx, &self.updates, (!cfg!(test)).then(platform::room));
+    }
+
+    /// How much higher the window is for it.
+    fn extra(&self, ctx: &egui::Context) -> f32 {
+        if self.settings.is_none() && self.page == Page::History { notice::extra(ctx, self.whole().y - 2.0 * ROOM) } else { 0.0 }
+    }
+
     fn take_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -587,6 +598,7 @@ impl App {
                     (self.waiting, self.unseen, self.refused) = (false, !again, false);
                     (self.since, self.had_focus) = (Instant::now(), false);
                     self.begin(ctx, if menu { Page::Menu } else { Page::History });
+                    self.asks_again(ctx);
                     if menu {
                         self.along = (self.starts)();
                     }
@@ -862,9 +874,12 @@ impl App {
             self.settle_height();
         }
         let whole = self.whole();
-        let sheet = Rect::from_min_size(Pos2::ZERO, whole).shrink(ROOM);
+        let extra = self.extra(&ctx);
+        let all = Rect::from_min_size(Pos2::ZERO, whole + vec2(0.0, extra)).shrink(ROOM);
+        let sheet = notice::beside(&ctx, all, extra);
+        let asks = notice::card_at(&ctx, all);
         let (focused, escape, beside) = ctx.input(|i| {
-            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::History && notice::on_badge(&self.updates, sheet, at)));
+            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::History && notice::on_badge(&self.updates, sheet, at)) && !asks.is_some_and(|card| card.contains(at)));
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
         // Clicking anywhere else closes it, on the shadow too.
@@ -904,7 +919,8 @@ impl App {
             look::sheet(ui.painter(), sheet);
             let there = motion::run(&ctx, turned(), motion::SMOOTH).map_or(1.0, |gone| motion::glide(gone / motion::SMOOTH));
             ui.multiply_opacity(there);
-            match self.page {
+            let page = self.page;
+            match page {
                 Page::History => {
                     self.draw_history(ui, sheet);
                     if notice::badge(ui, sheet, &self.updates) {
@@ -919,9 +935,14 @@ impl App {
                 }
                 page => self.draw_page(ui, sheet, page),
             }
+            if page == Page::History && self.page == Page::History && self.settings.is_none()
+                && let Some(answer) = notice::ask(ui, all, NAME, settings::mark)
+            {
+                self.updates.answer(answer);
+            }
             if self.leaving {
                 // Over everything, so nothing under it can be pressed.
-                ui.interact(sheet, Id::unique("leaving"), egui::Sense::click_and_drag());
+                ui.interact(all, Id::unique("leaving"), egui::Sense::click_and_drag());
                 ui.ctx().request_repaint();
             }
         });
@@ -931,7 +952,7 @@ impl App {
             return;
         }
         // Another page may have been asked for just now.
-        let size = if self.leaving { whole } else { self.whole() };
+        let size = (if self.leaving { whole } else { self.whole() }) + vec2(0.0, self.extra(&ctx));
         let size = (size * ctx.pixels_per_point()).round();
         if size != self.size {
             self.size = size;
@@ -1003,7 +1024,7 @@ impl eframe::App for App {
         self.take_events(ctx);
         self.hear_new();
         self.speak();
-        notice::tend(&self.updates, NAME, self.is_free());
+        notice::tend(&self.updates, NAME, self.is_free(), true);
         self.lend();
     }
 
