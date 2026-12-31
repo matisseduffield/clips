@@ -626,14 +626,16 @@ impl App {
     // ------------------------------------------------------------ about
 
     fn about(&mut self, ui: &egui::Ui, room: Rect) {
+        // The Store brings new versions, so there's no switch for them then.
+        let switch = if notice::from_store() { 0.0 } else { notice::SWITCHES + 10.0 };
         let list = room.expand2(vec2(4.0, 0.0));
-        let scroll = self.roll(ui, list.expand2(vec2(8.0, 0.0)), list, 372.0 + notice::SWITCH + LINE);
+        let scroll = self.roll(ui, list.expand2(vec2(8.0, 0.0)), list, 348.0 + switch + LINE);
         let part = &mut fade(ui, "scrolled", 1.0);
         part.set_clip_rect(list.intersect(ui.clip_rect()));
         let ui = &*part;
         let top = list.top() - motion::near(ui.ctx(), scroll);
         let painter = ui.painter();
-        let middle = pos2(room.center().x, top + 118.0);
+        let middle = pos2(room.center().x, top + 104.0);
         mark(painter, middle, 88.0);
         write_mid(painter, middle + vec2(0.0, 72.0), NAME, bold(22.0), 200.0, TEXT);
         write_mid(painter, middle + vec2(0.0, 96.0), &format!("Version {VERSION}"), medium(13.0), 200.0, QUIET);
@@ -657,10 +659,10 @@ impl App {
                 write(painter, rect.min + vec2(14.0, 83.0), then, medium(12.5), wide - 20.0, QUIET);
             }
         }
-        if notice::switch(ui, line_at(114.0, notice::SWITCH), &self.updates) {
+        if switch > 0.0 && notice::switches(ui, line_at(114.0, notice::SWITCHES), &self.updates, "While it’s closed") {
             self.sound(Sound::Switch);
         }
-        let rect = line_at(124.0 + notice::SWITCH, LINE);
+        let rect = line_at(114.0 + switch, LINE);
         card(painter, rect);
         if line(ui, rect, &Line { icon: Icon::Folder, words: "Files", end: End::More, below: false }).clicked() {
             careful::show_folder(&self.engine.folder);
@@ -724,7 +726,7 @@ impl App {
             }
             Ask::Reset { .. } => {
                 self.prefs = self.prefs.reset();
-                self.updates.turn(false);
+                self.updates.reset();
                 self.place_keys();
                 self.set_keys(self.prefs.keys);
                 self.changed();
