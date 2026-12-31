@@ -736,33 +736,25 @@ fn every_switch_of_the_history_works_and_is_saved() {
 }
 
 #[test]
-fn advanced_options_are_behind_one_switch() {
+fn nothing_is_hidden_behind_another_switch() {
     let mut s = Screen::full(1.0);
     s.settings(Section::History);
-    assert!(!s.has("Largest image"));
-    s.press("Advanced options");
-    assert!(saved(&s).advanced);
+    assert!(s.has("Largest image"));
     s.press("5 MB");
     assert_eq!(s.app.engine.rules.lock().unwrap().most_picture, 5 << 20);
-    s.press("Move repeated copies");
+    s.press("Move repeats");
     assert_eq!(s.app.keep(|keeper| keeper.to_top), Some(false));
-    // The last two are below the edge.
-    s.wheel(-20.0);
-    s.wait(0.5);
     s.press("Remove extra spaces");
     assert!(s.app.engine.rules.lock().unwrap().trim);
     s.press("Keep bold");
     assert!(!s.app.engine.rules.lock().unwrap().style && !saved(&s).style);
     let there = saved(&s);
     assert_eq!((there.largest, there.to_top, there.trim), (5, false, true));
-    // The same switch everywhere.
     s.press("Privacy");
     s.press("10 s");
     assert_eq!((s.app.engine.rules.lock().unwrap().after, saved(&s).after), (10_000, 10));
     s.press("General");
     assert!(s.has("Reset settings"));
-    s.press("Advanced options");
-    assert!(!s.has("Reset settings") && !saved(&s).advanced);
 }
 
 /// As happened if a backup held on to the file when Clips started: the usual settings were saved over the real ones, ignored apps and all.
@@ -786,7 +778,6 @@ fn settings_that_cannot_be_read_yet_are_waited_for_and_never_saved_over() {
     s.press("Resume");
     assert!(s.has("The settings can’t be read yet"), "{:?}", s.words());
     s.settings(Section::General);
-    s.app.prefs.advanced = true;
     s.wait(0.5);
     s.press("Reset settings");
     s.click(s.texts.iter().find(|(text, _)| text == "Reset").unwrap().1.center());
@@ -833,7 +824,7 @@ fn asked_to_close_only_the_window_goes() {
 #[test]
 fn resetting_asks_and_leaves_what_protects() {
     let mut s = Screen::full(1.0);
-    s.app.prefs = Prefs { days: 0, count: 2000, sounds: true, keys: false, paste: false, at_mouse: true, clear_after: true, hidden: true, after: 30, advanced: true, trim: true, ..Prefs::default() };
+    s.app.prefs = Prefs { days: 0, count: 2000, sounds: true, keys: false, paste: false, at_mouse: true, clear_after: true, hidden: true, after: 30, trim: true, ..Prefs::default() };
     s.app.prefs.ignore(&demo::source("Mail"), true);
     s.settings(Section::General);
     s.press("Reset settings");
@@ -844,7 +835,7 @@ fn resetting_asks_and_leaves_what_protects() {
     s.click(s.texts.iter().find(|(text, _)| text == "Reset").unwrap().1.center());
     s.wait(0.5);
     let there = saved(&s);
-    assert_eq!(there, Prefs { hidden: true, after: 30, advanced: true, ignore: vec![demo::source("Mail")], ..Prefs::default() });
+    assert_eq!(there, Prefs { hidden: true, after: 30, ignore: vec![demo::source("Mail")], ..Prefs::default() });
     assert!(KEYS.get() && s.clips().len() == 15);
 }
 
@@ -861,7 +852,7 @@ fn the_keys_can_be_given_back_and_refused() {
     s.press("Open with Windows + V");
     s.app.keys = |_| false;
     s.press("Open with Windows + V");
-    assert!(s.has("Windows won’t share Windows + V") && !s.has("Open at") && s.app.keys_refused);
+    assert!(s.has("Windows won’t share it") && !s.has("Open at") && s.app.keys_refused);
 }
 
 #[test]
@@ -1318,7 +1309,6 @@ fn words_stay_inside_and_never_cross() {
         keeper.add(New::Files(vec!["C:\\".to_owned() + &"long ".repeat(40)]), demo::source("Files"), NOW).unwrap();
     });
     s.app.note = Some("Something went wrong with a name that goes on and on and on".into());
-    s.app.prefs.advanced = true;
     for page in [Page::History, Page::Menu, Page::Clear] {
         s.open(page != Page::History);
         s.app.page = page;
@@ -1631,12 +1621,12 @@ fn the_gear_opens_the_settings() {
 
 /// Every page of the settings, and every question.
 pub fn all_settings(mut each: impl FnMut(&mut Screen, &str), scale: f32) {
-    for advanced in [false, true] {
+    for sounds in [false, true] {
         let mut s = Screen::full(scale);
-        s.app.prefs.advanced = advanced;
+        s.app.prefs.sounds = sounds;
         for section in [Section::Copies, Section::General, Section::History, Section::Privacy, Section::About] {
             s.settings(section);
-            each(&mut s, &format!("{section:?}{}", if advanced { ", advanced" } else { "" }));
+            each(&mut s, &format!("{section:?}{}", if sounds { ", with sounds" } else { "" }));
         }
     }
     let mut s = Screen::full(scale);
@@ -1660,7 +1650,6 @@ pub fn all_settings(mut each: impl FnMut(&mut Screen, &str), scale: f32) {
     s.press("Cancel");
     s.press("Clear history");
     each(&mut s, "Asked, clear");
-    s.app.prefs.advanced = true;
     s.settings(Section::General);
     s.press("Reset settings");
     each(&mut s, "Asked, reset");
@@ -1703,7 +1692,7 @@ fn the_settings_stay_inside_and_never_cross() {
 fn on_a_small_screen_all_of_the_settings_can_be_reached() {
     let mut s = Screen::full(2.0);
     s.most = vec2(960.0, 492.0);
-    s.app.prefs = Prefs { advanced: true, sounds: true, ..Prefs::default() };
+    s.app.prefs = Prefs { sounds: true, ..Prefs::default() };
     let window = Rect::from_min_size(Pos2::ZERO, vec2(settings::SETTINGS.x, 492.0));
     for (section, last) in [(Section::General, "Reset settings"), (Section::History, "Remove extra spaces"), (Section::Privacy, "Skip after Stash"), (Section::About, "Files"), (Section::Privacy, "Skip after Stash")] {
         s.settings(section);
@@ -1953,16 +1942,16 @@ fn with_animations_off_in_windows_everything_is_there_at_once() {
 fn the_parts_of_the_settings_open_and_close_smoothly() {
     let mut s = Screen::full(1.0);
     s.settings(Section::General);
-    let before = y(&s, "Start with Windows");
-    for (from, to, there) in [(before, before + 92.0, true), (before + 92.0, before, false)] {
+    let before = y(&s, "Reset settings");
+    for (from, to, there) in [(before, before + 80.0, true), (before + 80.0, before, false)] {
         s.click(s.at("Sounds"));
         let mut all = vec![from];
         for _ in 0..18 {
-            all.push(y(&s, "Start with Windows"));
+            all.push(y(&s, "Reset settings"));
             s.frame(Vec::new());
         }
         assert_eq!((*all.last().unwrap(), s.has("Volume")), (to, there), "{all:?}");
-        smooth(&all, 12.0);
+        smooth(&all, 17.0);
     }
     assert!(s.delay > Duration::from_secs(3600));
     s.click(s.at("Privacy"));
@@ -1995,7 +1984,7 @@ fn sounds_have_a_volume_and_can_be_tried() {
     s.click(pos2(808.0, line));
     assert_eq!(SOUNDS.get(), before + 2, "the button plays nothing");
     // All the way down is as good as off.
-    s.click(pos2(600.0, line));
+    s.click(pos2(641.0, line));
     s.click(pos2(808.0, line));
     assert_eq!((SOUNDS.get(), saved(&s).volume), (before + 2, 0));
 }
@@ -2364,7 +2353,6 @@ fn looking_for_versions_is_off_until_its_switched_on() {
     // Putting everything back switches it off too.
     s.press("Tell me about new versions");
     assert!(s.app.updates.on());
-    s.app.prefs.advanced = true;
     s.settings(Section::General);
     s.press("Reset settings");
     s.click(s.texts.iter().find(|(text, _)| text == "Reset").unwrap().1.center());
