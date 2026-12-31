@@ -7,6 +7,8 @@ use std::{io, path::{Path, PathBuf}};
 /// Nought is for always.
 pub const DAYS: [u64; 5] = [1, 7, 30, 90, 0];
 pub const COUNTS: [usize; 4] = [100, 500, 1000, 2000];
+/// How much all pictures together may take, in megabytes.
+pub const ROOMS: [u64; 4] = [256, 1024, 5120, 20_480];
 /// The largest picture that's saved, in megabytes.
 pub const LARGEST: [usize; 4] = [5, 10, 20, 40];
 /// How long copies are left alone after Stash or Swap, in seconds.
@@ -37,6 +39,7 @@ impl Height {
 pub struct Prefs {
     pub days: u64,
     pub count: usize,
+    pub room: u64,
     pub text: bool,
     pub links: bool,
     pub pictures: bool,
@@ -85,6 +88,7 @@ impl Default for Prefs {
         Self {
             days: 30,
             count: 500,
+            room: 1024,
             text: true,
             links: true,
             pictures: true,
@@ -123,7 +127,7 @@ fn file(folder: &Path) -> PathBuf {
 impl Prefs {
     /// For when nobody knows what was chosen: nothing new is kept, and nothing that's there is too old or too much.
     fn lost() -> Self {
-        Self { paused: true, days: 0, count: COUNTS[COUNTS.len() - 1], ..Self::default() }
+        Self { paused: true, days: 0, count: COUNTS[COUNTS.len() - 1], room: ROOMS[ROOMS.len() - 1], ..Self::default() }
     }
 
     /// The same until they can be read, and as careful as they may turn out to be.
@@ -155,9 +159,15 @@ impl Prefs {
         let ignore: Option<Vec<Source>> = read(&all, "ignore");
         // Versions before 0.2 had other numbers. The next one up, so that nothing has to go.
         let count = read(&all, "count").map_or(usual.count, |count: usize| COUNTS.into_iter().find(|there| *there >= count).unwrap_or(usual.count));
+        // Versions before 0.7 had no choice, and less. If it can't be told what was chosen, nothing has to go either.
+        let room = match all.get("room") {
+            None => usual.room,
+            Some(room) => ROOMS.into_iter().find(|there| room.as_u64().is_some_and(|room| *there >= room)).unwrap_or(ROOMS[ROOMS.len() - 1]),
+        };
         Ok(Self {
             days: read(&all, "days").filter(|days| DAYS.contains(days)).unwrap_or(usual.days),
             count,
+            room,
             text: switch("text", true),
             links: switch("links", true),
             pictures: switch("pictures", true),
@@ -213,12 +223,17 @@ impl Prefs {
     }
 
     pub fn limits(&self) -> Limits {
-        Limits { count: self.count, days: self.days, ..Limits::default() }
+        Limits { count: self.count, days: self.days, pictures: self.room << 20, ..Limits::default() }
     }
 
     /// Everything as it was at first, but for what protects something: the ignored programs, a pause, and what's kept out of pictures.
     pub fn reset(&self) -> Self {
         Self { ignore: self.ignore.clone(), paused: self.paused, until: self.until, hidden: self.hidden, after: self.after, anchor: self.anchor, advanced: self.advanced, unread: self.unread, ..Self::default() }
+    }
+
+    /// The next size up, if there is one.
+    pub fn more_room(&self) -> Option<u64> {
+        ROOMS.into_iter().find(|room| *room > self.room)
     }
 
     pub fn ignores(&self, source: &Source) -> bool {

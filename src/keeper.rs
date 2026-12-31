@@ -24,7 +24,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { count: 500, days: 30, text: 8 * 1024 * 1024, pictures: 256 * 1024 * 1024 }
+        Self { count: 500, days: 30, text: 8 * 1024 * 1024, pictures: 1024 * 1024 * 1024 }
     }
 }
 
@@ -232,10 +232,7 @@ impl Keeper {
 
     fn cut(limits: Limits, contents: &mut Contents, now: u64) {
         let Limits { count, days, text, pictures } = limits;
-        let pinned = |all: &Contents| all.clips.iter().filter(|clip| clip.pinned).fold((0, 0, 0), |sum, clip| add(sum, &clip.body));
-        // They may be more than that if the limits were higher when they were pinned. The other half is still for the rest.
-        let (many, words, shots) = pinned(contents);
-        let mut used = (many.min(count / 2), words.min(text / 2), shots.min(pictures / 2));
+        let mut used = Self::pinned_room(limits, contents);
         // Too many pictures are no reason to drop text, nor the other way round.
         let (mut full, mut no_text, mut no_pictures) = (false, false, false);
         contents.clips.retain(|clip| {
@@ -265,6 +262,19 @@ impl Keeper {
                 }
             }
         }
+    }
+
+    /// What the pinned ones take of these limits. They may be more than half of it if the limits were higher when they were pinned. The
+    /// other half is still for the rest.
+    fn pinned_room(limits: Limits, contents: &Contents) -> (usize, usize, u64) {
+        let (many, words, shots) = contents.clips.iter().filter(|clip| clip.pinned).fold((0, 0, 0), |sum, clip| add(sum, &clip.body));
+        (many.min(limits.count / 2), words.min(limits.text / 2), shots.min(limits.pictures / 2))
+    }
+
+    /// How much of the room for pictures is taken, by the same count that decides when the oldest has to go.
+    pub fn room_used(&self) -> u64 {
+        let rest = self.contents.clips.iter().filter(|clip| !clip.pinned).fold((0, 0, 0), |sum, clip| add(sum, &clip.body)).2;
+        Self::pinned_room(self.limits, &self.contents).2 + rest
     }
 
     /// How many would have to go by these limits.

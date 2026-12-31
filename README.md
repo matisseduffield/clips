@@ -4,7 +4,7 @@
 <sub>One small program. No installer, no account. Online only to look for new versions, if you switch that on.</sub></p>
 
 - **Windows + V** opens it right where you're typing. Type to search, press Enter to paste, bold and links included, or **Shift + Enter** for plain text. Right-click a copy to see all of it.
-- **Text, links, colours, pictures and files,** each on its own if you like.
+- **Text, links, colours, pictures and files,** each on its own if you like, with room for up to 20 GB of pictures.
 - **All of it in one table,** behind the gear: sort it, search it, and open a line to see the whole copy.
 - **Pin** what you use a lot. The rest goes after 30 days, or whenever you choose.
 - **Private.** The history is encrypted, and anything a password manager marks as private is never kept.

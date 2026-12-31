@@ -248,6 +248,24 @@ fn pictures() {
             *s.app.engine.missed.lock().unwrap() = Some((clips::board::Skip::Near("Stash"), tests::NOW));
             s.open(false);
             save("26 left out", &s);
+            *s.app.engine.missed.lock().unwrap() = None;
+            s.app.prefs.paused = false;
+            for day in 1..5 {
+                s.app.keep(|keeper| keeper.add(clips::keeper::New::Picture(clips::shapes::shot_of(&demo::hills(700 + day, 500, day % 2 == 0)).unwrap()), demo::source("Paint"), tests::NOW - u64::from(day)).map(drop)).unwrap().unwrap();
+            }
+            for (name, part) in [("a few", 0.3), ("almost full", 0.94)] {
+                s.app.keep(|keeper| keeper.limits.pictures = (keeper.room_used() as f64 / part) as u64).unwrap();
+                s.open(false);
+                s.press("Images");
+                // As if they were large ones.
+                s.app.room = Some(((1024.0 * part) as u64 * (1 << 20), 1 << 30));
+                s.wait(0.5);
+                save(&format!("28 meter, {name}"), &s);
+            }
+            s.point(s.at("More"));
+            save("28 meter, pointed at", &s);
+            s.press("More");
+            save("28 meter, more", &s);
         });
         all.spawn(|| {
             let mut s = Screen::empty(SCALE);

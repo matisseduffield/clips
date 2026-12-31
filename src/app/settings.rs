@@ -4,7 +4,7 @@ use super::{parts::{CARD, Kind, VIOLET, cut, glow, press, write_mid}, *};
 use clips::{
     board::NEVER,
     icons::Icon,
-    prefs::{AFTER, COUNTS, DAYS, Height, LARGEST},
+    prefs::{AFTER, COUNTS, DAYS, Height, LARGEST, ROOMS},
 };
 use eframe::egui::{Painter, PointerButton, Response, Sense, Stroke, StrokeKind, UiBuilder, epaint::RectShape};
 use popup::{careful, look::{AMBER, PANEL}, paint};
@@ -35,7 +35,7 @@ pub enum Section {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ask {
     /// These limits, and how many copies are over them.
-    Fewer { days: u64, count: usize, gone: usize },
+    Fewer { days: u64, count: usize, room: u64, gone: usize },
     Clear { pinned_too: bool },
     Reset { gone: usize },
 }
@@ -87,8 +87,14 @@ pub(super) fn size(bytes: u64) -> String {
         1..=1023 => "Under 1 KB".into(),
         _ if megabytes < 0.95 => format!("{} KB", bytes / 1024),
         _ if megabytes < 9.95 => format!("{megabytes:.1} MB"),
-        _ => format!("{megabytes:.0} MB"),
+        _ if megabytes < 1023.5 => format!("{megabytes:.0} MB"),
+        _ => format!("{:.1} GB", megabytes / 1024.0),
     }
+}
+
+/// One of the sizes to choose from, given in megabytes.
+pub(super) fn room(megabytes: u64) -> String {
+    if megabytes < 1024 { format!("{megabytes} MB") } else { format!("{} GB", megabytes / 1024) }
 }
 
 pub(super) fn copies(many: usize) -> String {
@@ -379,15 +385,19 @@ impl App {
     }
 
     /// Used at once if nothing is lost by it.
-    fn limit(&mut self, days: u64, count: usize) {
-        let gone = self.over(&Prefs { days, count, ..self.prefs.clone() });
+    fn limit(&mut self, days: u64, count: usize, room: u64) {
+        let gone = self.over(&Prefs { days, count, room, ..self.prefs.clone() });
         if gone > 0 {
-            return self.ask(Some(Ask::Fewer { days, count, gone }));
+            return self.ask(Some(Ask::Fewer { days, count, room, gone }));
         }
-        (self.prefs.days, self.prefs.count) = (days, count);
-        self.changed();
+        self.set_limits(days, count, room);
         // The next one to go may have to go sooner than was worked out.
         self.engine.ask(Job::Tidy);
+    }
+
+    fn set_limits(&mut self, days: u64, count: usize, room: u64) {
+        (self.prefs.days, self.prefs.count, self.prefs.room) = (days, count, room);
+        self.changed();
     }
 
     /// What's over the limits goes now, and the next time is worked out again.
@@ -399,7 +409,7 @@ impl App {
 
     fn history_page(&mut self, ui: &egui::Ui, room: Rect) {
         title(ui, room, "History");
-        let long = 92.0 + 12.0 + 4.0 * LINE + 10.0 + LINE * (1.0 + 4.0 * self.advanced_open(ui.ctx()));
+        let long = 92.0 + 12.0 + 5.0 * LINE + 10.0 + LINE * (1.0 + 4.0 * self.advanced_open(ui.ctx()));
         let (ui, top) = self.rolled(ui, room.with_min_y(room.top() + 45.0), long);
         let ui = &ui;
         let hero = Rect::from_min_size(pos2(room.left(), top), vec2(room.width(), 92.0));
@@ -420,16 +430,20 @@ impl App {
             }
         }
         let y = hero.bottom() + 12.0;
-        card(ui.painter(), rows(room, y, 0, 4.0));
+        card(ui.painter(), rows(room, y, 0, 5.0));
         let on = DAYS.iter().position(|days| *days == self.prefs.days).unwrap_or(2);
         if let Some(at) = choice(ui, rows(room, y, 0, 1.0), (Icon::Clock, ORANGE, "Keep copies for", false), &["1 day", "7 days", "30 days", "90 days", "Always"], on) {
-            self.limit(DAYS[at], self.prefs.count);
+            self.limit(DAYS[at], self.prefs.count, self.prefs.room);
         }
         let on = COUNTS.iter().position(|count| *count == self.prefs.count).unwrap_or(1);
         if let Some(at) = choice(ui, rows(room, y, 1, 1.0), (Icon::Bars, VIOLET, "Keep up to", true), &["100", "500", "1000", "2000"], on) {
-            self.limit(self.prefs.days, COUNTS[at]);
+            self.limit(self.prefs.days, COUNTS[at], self.prefs.room);
         }
-        let rect = rows(room, y, 2, 1.0);
+        let on = ROOMS.iter().position(|room| *room == self.prefs.room).unwrap_or(1);
+        if let Some(at) = choice(ui, rows(room, y, 2, 1.0), (Icon::Image, LEAF, "Room for images", true), &["256 MB", "1 GB", "5 GB", "20 GB"], on) {
+            self.limit(self.prefs.days, self.prefs.count, ROOMS[at]);
+        }
+        let rect = rows(room, y, 3, 1.0);
         front(ui.painter(), rect, Icon::Sheets, BLUE, "Save", true);
         let all = [("Text", Icon::Letters, self.prefs.text), ("Links", Icon::Link, self.prefs.links), ("Images", Icon::Image, self.prefs.pictures), ("Files", Icon::File, self.prefs.files)];
         if let Some(at) = chips(ui, rect.right_center() - vec2(13.0, 0.0), &all) {
@@ -437,14 +451,14 @@ impl App {
             *which.into_iter().nth(at).expect("there are four") ^= true;
             self.changed();
         }
-        if line(ui, rows(room, y, 3, 1.0), &Line { icon: Icon::Pin, colour: PINK, words: "Pinned on top", end: End::Switch(self.prefs.pinned_top), below: true }).clicked() {
+        if line(ui, rows(room, y, 4, 1.0), &Line { icon: Icon::Pin, colour: PINK, words: "Pinned on top", end: End::Switch(self.prefs.pinned_top), below: true }).clicked() {
             self.prefs.pinned_top ^= true;
             self.changed();
         }
-        let y = y + 4.0 * LINE + 10.0;
+        let y = y + 5.0 * LINE + 10.0;
         let Some(part) = &self.advanced(ui, room, y, 4) else { return };
         let on = LARGEST.iter().position(|most| *most == self.prefs.largest).unwrap_or(3);
-        if let Some(at) = choice(part, rows(room, y, 1, 1.0), (Icon::Image, LEAF, "Largest image", true), &["5 MB", "10 MB", "20 MB", "40 MB"], on) {
+        if let Some(at) = choice(part, rows(room, y, 1, 1.0), (Icon::Image, TEAL, "Largest image", true), &["5 MB", "10 MB", "20 MB", "40 MB"], on) {
             self.prefs.largest = LARGEST[at];
             self.changed();
         }
@@ -707,9 +721,8 @@ impl App {
         }
         self.ask(None);
         match ask {
-            Ask::Fewer { days, count, .. } => {
-                (self.prefs.days, self.prefs.count) = (days, count);
-                self.changed();
+            Ask::Fewer { days, count, room, .. } => {
+                self.set_limits(days, count, room);
                 self.tidy();
             }
             Ask::Clear { pinned_too } => {

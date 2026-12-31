@@ -78,6 +78,7 @@ struct Shown {
     face: Face,
 }
 
+
 #[derive(Clone)]
 enum Face {
     Line(String, String),
@@ -144,6 +145,8 @@ pub struct App {
     note: Option<String>,
     /// A copy was left alone, and why. Said once, the next time the popup opens.
     missed: Option<String>,
+    /// How much all images together take, and how much they may. None if there are none.
+    room: Option<(u64, u64)>,
     /// Clearing takes the pinned ones too.
     pinned_too: bool,
     /// Programs on the page of ignored ones.
@@ -307,6 +310,7 @@ impl App {
             tones: HashMap::new(),
             note: None,
             missed: None,
+            room: None,
             pinned_too: false,
             programs: Vec::new(),
             asked: None,
@@ -644,6 +648,13 @@ impl App {
         }
     }
 
+    /// The next size up.
+    fn give_room(&mut self, room: u64) {
+        self.prefs.room = room;
+        self.changed();
+        self.room = self.room.map(|(used, _)| (used, self.prefs.limits().pictures));
+    }
+
     fn turn_to(&mut self, ctx: &egui::Context, page: Page) {
         self.page = page;
         self.to_top(ctx);
@@ -691,6 +702,7 @@ impl App {
                 },
             })
             .collect();
+        self.room = Some((keeper.room_used(), keeper.limits.pictures)).filter(|(used, _)| *used > 0);
         drop(state);
         let mut shown = shown;
         if made.pinned_top {
@@ -807,6 +819,7 @@ impl App {
         self.programs.clear();
         self.asked = None;
         self.missed = None;
+        self.room = None;
         self.front = None;
     }
 

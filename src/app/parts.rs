@@ -55,7 +55,7 @@ pub fn glow(painter: &Painter, rect: Rect, radius: u8, colour: Color32, at: f32)
 }
 
 /// For whoever uses the keyboard.
-fn focused(painter: &Painter, rect: Rect, radius: u8, answer: &Response) {
+pub fn focused(painter: &Painter, rect: Rect, radius: u8, answer: &Response) {
     if answer.has_focus() {
         painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.5, BLUE), StrokeKind::Inside);
     }
@@ -67,7 +67,7 @@ pub fn press(ui: &egui::Ui, rect: Rect, id: Id, says: &str) -> Response {
     answer
 }
 
-fn near(ctx: &egui::Context, answer: &Response) -> f32 {
+pub fn near(ctx: &egui::Context, answer: &Response) -> f32 {
     motion::turn(ctx, answer.id.with("near"), answer.hovered() || answer.has_focus(), motion::QUICK)
 }
 

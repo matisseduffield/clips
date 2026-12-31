@@ -17,8 +17,8 @@ const HEAD: f32 = 32.0;
 const SUM: f32 = 36.0;
 /// Where the words of a line start, from the left, and the other columns, from the right.
 const WORDS: f32 = 33.0;
-const KIND: f32 = 350.0;
-const FROM: f32 = 288.0;
+const KIND: f32 = 354.0;
+const FROM: f32 = 292.0;
 const WHEN: f32 = 146.0;
 const END: f32 = 14.0;
 /// Under a line that's open: what it's in, beside what's known about it.

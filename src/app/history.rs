@@ -20,6 +20,8 @@ const PICTURE: f32 = 96.0;
 const LEAST: f32 = 4.0 * OPTION;
 /// The line under the list: paused, or something that went wrong.
 const NOTE: f32 = 36.0;
+/// Words to press. The usual blue is too dark for letters.
+const LINK: Color32 = Color32::from_rgb(0x6F, 0xA3, 0xF5);
 /// The page for a history that can't be opened.
 const BROKEN: f32 = 212.0;
 
@@ -182,6 +184,16 @@ impl App {
         self.note.is_some() || self.missed.is_some() || self.prefs.paused && !(self.shown.is_empty() && self.search.is_empty() && self.filter == Filter::All)
     }
 
+    /// Images have a meter under them, unless something has to be said there.
+    fn metered(&self) -> bool {
+        self.filter == Filter::Images && self.room.is_some() && !self.noted()
+    }
+
+    /// The meter takes its place from the list, so that the popup stays as it is when another kind is chosen.
+    fn list_high(&self) -> f32 {
+        self.high - if self.metered() { MARGIN + NOTE } else { 0.0 }
+    }
+
     pub(super) fn history_high(&self) -> f32 {
         if self.broken.is_some() {
             return BROKEN;
@@ -207,9 +219,11 @@ impl App {
             self.table.tab = tab;
             return;
         }
-        let list = Rect::from_min_size(sheet.min + vec2(MARGIN, TITLE), vec2(INSIDE, self.high));
         let bar = bar(sheet);
         self.refresh();
+        let list = Rect::from_min_size(sheet.min + vec2(MARGIN, TITLE), vec2(INSIDE, self.list_high()));
+        // Something lies between the list and the bar.
+        let ends = self.noted() || self.metered();
         if std::mem::take(&mut self.shift.fresh) {
             motion::begin(ui.ctx(), shifted());
         }
@@ -219,7 +233,7 @@ impl App {
             None => self.shift = Shift::default(),
         }
         // Between the list and the bar the next row is on its way under it.
-        let view = if self.noted() { list } else { list.with_max_y(bar.top()) };
+        let view = if ends { list } else { list.with_max_y(bar.top()) };
         self.leftovers(ui, view, list);
         if self.shown.is_empty() {
             let there = if self.shift.gone.is_empty() { 1.0 } else { motion::glide(self.shift.at) };
@@ -230,7 +244,7 @@ impl App {
         } else {
             self.list(ui, sheet, view, list, how);
         }
-        if !self.noted() {
+        if !ends {
             let end = Rect::from_min_max(pos2(sheet.left() + 1.0, list.bottom() - 6.0), pos2(sheet.right() - 7.0, bar.top()));
             fade(ui.painter(), end, PANEL.gamma_multiply(0.0), PANEL);
         }
@@ -245,8 +259,11 @@ impl App {
             self.refresh();
             return self.enter(how);
         }
+        let under = Rect::from_min_size(list.left_bottom() + vec2(0.0, MARGIN), vec2(INSIDE, NOTE));
         if self.noted() {
-            self.draw_note(ui, Rect::from_min_size(list.left_bottom() + vec2(0.0, MARGIN), vec2(INSIDE, NOTE)));
+            self.draw_note(ui, under);
+        } else if self.metered() {
+            self.draw_meter(ui, under);
         }
     }
 
@@ -271,7 +288,7 @@ impl App {
 
     pub(super) fn bring_into_view(&mut self, at: usize) {
         let place = places(&self.shown, self.filter == Filter::Images).0[at];
-        self.scroll = self.scroll.min(place.top()).max(place.bottom() - self.high).max(0.0);
+        self.scroll = self.scroll.min(place.top()).max(place.bottom() - self.list_high()).max(0.0);
     }
 
     /// The arrows go through the list while the search box keeps the keyboard, and so do Page Up, Page Down, Home and End. Delete deletes
@@ -345,7 +362,8 @@ impl App {
         let grid = self.filter == Filter::Images;
         let places = places(&self.shown, grid).0;
         let (last, step) = (places.len() - 1, if grid { 2 } else { 1 });
-        let fits = |to: &usize| if on { places[*to].bottom() - places[at].top() <= self.high } else { places[at].bottom() - places[*to].top() <= self.high };
+        let high = self.list_high();
+        let fits = |to: &usize| if on { places[*to].bottom() - places[at].top() <= high } else { places[at].bottom() - places[*to].top() <= high };
         // In the same column of the images.
         if on {
             let far = (at..=last).step_by(step).take_while(fits).last().unwrap_or(at);
@@ -360,7 +378,7 @@ impl App {
     fn behind_glass(&self, ctx: &egui::Context, painter: &egui::Painter, bar: Rect, list: Rect) -> Vec<Blur> {
         const ROWS: usize = TONES.1;
         let mut all = Vec::new();
-        if self.noted() || self.shown.is_empty() {
+        if self.noted() || self.metered() || self.shown.is_empty() {
             return all;
         }
         let (places, high) = places(&self.shown, self.filter == Filter::Images);
@@ -641,6 +659,39 @@ impl App {
                 self.pause(false);
             }
         }
+    }
+
+    /// How full the room for images is. Once the oldest will soon have to go it's amber, and one press gives more.
+    fn draw_meter(&mut self, ui: &egui::Ui, rect: Rect) {
+        let Some((used, room)) = self.room else { return };
+        let (ctx, painter) = (ui.ctx(), ui.painter());
+        painter.rect_filled(rect, CornerRadius::same(10), CARD);
+        let nearly = used >= room - room / 8;
+        let more = self.prefs.more_room().filter(|_| nearly);
+        let mut end = rect.right() - 12.0;
+        if let Some(more) = more {
+            let words = cut(painter, "More", bold(13.0), 60.0, LINK);
+            let place = Rect::from_min_max(pos2(rect.right() - words.size().x - 24.0, rect.top() + 4.0), rect.max - Vec2::splat(4.0));
+            let answer = press(ui, place, Id::unique("more room"), "More room for images");
+            let lit = near(ctx, &answer);
+            glow(painter, place, 8, white(16), lit);
+            focused(painter, place, 8, &answer);
+            write_mid(painter, place.center(), "More", bold(13.0), 60.0, LINK.lerp_to_gamma(TEXT, 0.35 * lit));
+            end = place.left() - 6.0;
+            if answer.clicked() {
+                self.give_room(more);
+            }
+        }
+        let says = format!("{} of {}", settings::size(used), settings::room(room >> 20));
+        let galley = cut(painter, &says, medium(12.0), 150.0, QUIET);
+        let left = motion::near(ctx, end - galley.size().x);
+        write(painter, pos2(left, rect.center().y), galley);
+        let track = Rect::from_min_max(pos2(rect.left() + 12.0, rect.center().y - 2.5), pos2(left - 12.0, rect.center().y + 2.5));
+        let full = motion::travel(ctx, Id::unique("room"), (used as f32 / room.max(1) as f32).min(1.0), motion::SMOOTH);
+        let amber = motion::turn(ctx, Id::unique("room nearly full"), nearly, motion::SMOOTH);
+        painter.rect_filled(track, CornerRadius::same(3), white(30));
+        // Never less than a dot, as there's something.
+        painter.rect_filled(track.with_max_x(track.left() + (track.width() * full).max(track.height())), CornerRadius::same(3), BLUE.lerp_to_gamma(AMBER, amber));
     }
 
     /// Nothing is thrown away here: whatever is chosen, the old files are put aside.

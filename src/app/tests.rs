@@ -681,7 +681,7 @@ fn fewer_copies_are_asked_about_first() {
     s.press("Always");
     assert_eq!((saved(&s).days, s.app.keep(|keeper| keeper.limits.days)), (0, Some(0)));
     s.press("1 day");
-    let Some(Ask::Fewer { days: 1, count: 500, gone }) = s.app.settings.unwrap().ask else { panic!("{:?}", s.app.settings) };
+    let Some(Ask::Fewer { days: 1, count: 500, room: 1024, gone }) = s.app.settings.unwrap().ask else { panic!("{:?}", s.app.settings) };
     let old = s.clips().iter().filter(|clip| !clip.pinned && NOW - clip.fresh >= 86_400).count();
     assert_eq!(gone, old);
     assert!(s.has(&format!("{old} copies will be deleted.")), "{:?}", s.words());
@@ -746,11 +746,11 @@ fn advanced_options_are_behind_one_switch() {
     assert_eq!(s.app.engine.rules.lock().unwrap().most_picture, 5 << 20);
     s.press("Move repeated copies");
     assert_eq!(s.app.keep(|keeper| keeper.to_top), Some(false));
-    s.press("Remove extra spaces");
-    assert!(s.app.engine.rules.lock().unwrap().trim);
-    // The last one is below the edge.
+    // The last two are below the edge.
     s.wheel(-20.0);
     s.wait(0.5);
+    s.press("Remove extra spaces");
+    assert!(s.app.engine.rules.lock().unwrap().trim);
     s.press("Keep bold");
     assert!(!s.app.engine.rules.lock().unwrap().style && !saved(&s).style);
     let there = saved(&s);
@@ -1133,7 +1133,7 @@ fn clearing_from_the_settings_asks_too() {
 
 #[test]
 fn what_it_takes_is_said_in_few_letters() {
-    for (bytes, says) in [(0, "Copy something"), (900, "Under 1 KB"), (20_480, "20 KB"), (2_600_000, "2.5 MB"), (200 << 20, "200 MB")] {
+    for (bytes, says) in [(0, "Copy something"), (900, "Under 1 KB"), (20_480, "20 KB"), (2_600_000, "2.5 MB"), (200 << 20, "200 MB"), ((1 << 30) - 1, "1.0 GB"), (3 << 29, "1.5 GB")] {
         assert_eq!(settings::size_for_tests(bytes), says);
     }
 }
@@ -1232,6 +1232,80 @@ fn a_copy_that_was_left_out_is_said_once() {
     miss(&s, NOW - 601);
     s.open(false);
     assert!(!s.has("Stash was open. Copy it again"), "nobody's looking for it any more");
+}
+
+/// So little room that the images there take this part of it.
+fn leave(s: &mut Screen, part: f64) {
+    s.app.keep(|keeper| keeper.limits.pictures = (keeper.room_used() as f64 / part) as u64).unwrap();
+    s.open(false);
+}
+
+#[test]
+fn images_have_a_meter_that_turns_amber_before_any_go() {
+    let mut s = Screen::full(1.0);
+    let size = s.size();
+    assert!(!s.texts.iter().any(|(text, _)| text.ends_with(" of 1 GB")), "only under the images");
+    s.press("Images");
+    assert!(s.texts.iter().any(|(text, _)| text.ends_with(" KB of 1 GB")), "{:?}", s.words());
+    assert!(!s.has("More") && s.size() == size, "the popup stays as high as it was");
+    leave(&mut s, 0.86);
+    s.press("Images");
+    assert!(!s.has("More"));
+    leave(&mut s, 0.9);
+    assert!(!s.has("More"), "the others know nothing of it");
+    s.press("Images");
+    s.press("More");
+    assert!(s.texts.iter().any(|(text, _)| text.ends_with(" KB of 5 GB")) && !s.has("More"), "{:?}", s.words());
+    assert_eq!((saved(&s).room, s.app.keep(|keeper| keeper.limits.pictures)), (5120, Some(5 << 30)), "it counts at once");
+    // At the most there is, there's no more to press for.
+    leave(&mut s, 0.9);
+    s.app.prefs.room = 20_480;
+    s.press("Images");
+    assert!(!s.has("More"));
+}
+
+#[test]
+fn the_meter_gives_way_to_what_matters_more_and_to_no_images() {
+    let mut s = Screen::full(1.0);
+    let meter = |s: &Screen| s.texts.iter().any(|(text, _)| text.ends_with(" of 1 GB"));
+    s.press("Images");
+    assert!(meter(&s));
+    s.app.note = Some("Something went wrong".into());
+    s.wait(0.2);
+    assert!(s.has("Something went wrong") && !meter(&s));
+    s.press("OK");
+    assert!(meter(&s));
+    // The last row can be reached with the keyboard and with the wheel, and ends above it.
+    s.key(Key::End);
+    s.wait(0.5);
+    let list = s.app.shown.len() - 1;
+    let place = history::places_for_tests(&s.app.shown, true)[list];
+    assert!(place.bottom() - s.app.scroll <= s.app.high - 44.0 + 0.5);
+    s.app.keep(|keeper| keeper.clear(true, NOW)).unwrap().unwrap();
+    s.app.keep(|keeper| keeper.add(New::Text("words".into()), demo::source("Notes"), NOW).map(drop)).unwrap().unwrap();
+    s.wait(1.0);
+    assert!(s.has("No images yet") && !meter(&s));
+}
+
+#[test]
+fn less_room_for_images_asks_first() {
+    // Three that say they take 100 MB each. Their files aren't needed for this.
+    let clips = (0..3u8).map(|n| Clip { id: format!("{n:032x}"), at: engine::now(), fresh: engine::now(), source: demo::source("Paint"), pinned: false, body: Body::Picture { wide: 9, high: 9, bytes: 100 << 20, hash: Default::default() }, styled: 0 }).collect();
+    let mut s = Screen::start(1.0, |folder| clips::vault::Vault::new(&Open).unwrap().save(folder, &clips::vault::Contents { clips }, 0).unwrap());
+    assert_eq!(s.clips().len(), 3, "there's room for them now");
+    s.settings(Section::History);
+    assert!(s.has("300 MB"));
+    s.press("5 GB");
+    assert_eq!((s.app.prefs.room, Prefs::read(&s.folder).unwrap().room), (5120, 5120));
+    s.press("256 MB");
+    let Some(Ask::Fewer { days: 30, count: 500, room: 256, gone }) = s.app.settings.unwrap().ask else { panic!("{:?}", s.app.settings) };
+    assert_eq!(gone, 1);
+    assert!(s.has("1 copy will be deleted."));
+    s.press("Cancel");
+    assert_eq!((s.app.prefs.room, s.clips().len()), (5120, 3));
+    s.press("256 MB");
+    s.press("Delete");
+    assert_eq!((s.app.prefs.room, s.clips().len()), (256, 2));
 }
 
 #[test]

@@ -276,7 +276,7 @@ fn the_oldest_go_when_there_are_too_many_and_pinned_ones_stay() {
         keeper.add(text(&n.to_string()), app("Notes"), T + n).unwrap();
     }
     assert_eq!(lines(&keeper), ["9", "8", "7", "6", "5", "0"]);
-    assert_eq!(Limits::default(), Limits { count: 500, days: 30, text: 8 << 20, pictures: 256 << 20 });
+    assert_eq!(Limits::default(), Limits { count: 500, days: 30, text: 8 << 20, pictures: 1 << 30 });
 }
 
 #[test]
@@ -295,6 +295,15 @@ fn text_and_pictures_have_only_so_much_room() {
     keeper.add(picture(3), app("Paint"), T).unwrap();
     assert!(keeper.get(&first).is_none());
     assert_eq!(fs::read_dir(vault::pictures(&folder.0)).unwrap().count(), 4, "its files went along");
+    assert_eq!(keeper.room_used(), bytes * 2);
+    // Pinned ones never count for more than half of it, as the other half is for new ones.
+    keeper.limits.pictures = bytes * 9;
+    for id in keeper.clips().iter().filter(|clip| clip.body.text().is_none()).map(|clip| clip.id.clone()).collect::<Vec<_>>() {
+        keeper.pin(&id, true, T).unwrap();
+    }
+    assert_eq!(keeper.room_used(), bytes * 2);
+    keeper.limits.pictures = bytes * 2;
+    assert_eq!(keeper.room_used(), bytes);
 }
 
 #[test]
@@ -893,7 +902,7 @@ fn settings_that_something_holds_on_to_are_not_taken_for_none() {
     let prefs = Prefs::load(&folder.0);
     assert!(prefs.unread && prefs.paused && prefs.save(&folder.0).is_err() && prefs.reset().save(&folder.0).is_err());
     // Until it's known what was chosen, nothing is too old or too much.
-    assert_eq!((prefs.limits().days, prefs.limits().count), (0, 2000));
+    assert_eq!((prefs.limits().days, prefs.limits().count, prefs.limits().pictures), (0, 2000, 20 << 30));
     drop(held);
     assert_eq!(Prefs::load(&folder.0).count, 100);
     // Damaged, but it can't be put aside just now: it isn't written over either.
@@ -928,6 +937,24 @@ fn strange_numbers_in_the_settings_never_make_it_less_careful() {
     let prefs = Prefs::load(&folder.0);
     assert_eq!(prefs, Prefs::default());
     assert_eq!(Prefs { after: 0, ..Prefs::default() }.rules().after, clips::board::LATELY);
+}
+
+#[test]
+fn room_for_images_that_nobody_can_read_is_never_less() {
+    let folder = Folder::new();
+    let room = |says: &str| {
+        fs::write(folder.0.join("settings.json"), format!(r#"{{"ignore":[],"paused":false{says}}}"#)).unwrap();
+        Prefs::load(&folder.0).room
+    };
+    // Versions before 0.7 had 256 MB and said nothing about it.
+    assert_eq!(room(""), 1024);
+    for (says, is) in [("256", 256), ("5120", 5120), ("300", 1024), ("99999", 20_480), ("\"all\"", 20_480), ("-1", 20_480), ("null", 20_480)] {
+        assert_eq!(room(&format!(r#","room":{says}"#)), is, "{says}");
+    }
+    let chosen = Prefs { room: 5120, ..Prefs::default() };
+    chosen.save(&folder.0).unwrap();
+    assert_eq!(Prefs::load(&folder.0), chosen);
+    assert_eq!((chosen.limits().pictures, chosen.more_room(), Prefs { room: 20_480, ..chosen }.more_room()), (5 << 30, Some(20_480), None));
 }
 
 #[test]
@@ -1063,6 +1090,8 @@ fn settings_of_0_2_0_carry_over_and_the_new_ones_start_quiet() {
     assert!(now.as_object_mut().unwrap().remove("clear_restart") == Some(false.into()));
     assert!(now.as_object_mut().unwrap().remove("volume").is_some() && now.as_object_mut().unwrap().remove("sound_new").is_some());
     assert!(now.as_object_mut().unwrap().remove("style") == Some(true.into()));
+    // There's more room for images than that version had.
+    assert!(now.as_object_mut().unwrap().remove("room") == Some(1024.into()));
     // Whoever chose the mouse keeps it.
     assert!(now.as_object_mut().unwrap().remove("at_text") == Some(true.into()) && prefs.at_mouse);
     assert_eq!(now, serde_json::from_str::<serde_json::Value>(old).unwrap());
