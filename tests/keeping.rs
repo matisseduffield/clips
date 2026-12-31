@@ -923,7 +923,7 @@ fn settings_of_the_first_version_carry_over() {
     fs::write(folder.0.join("settings.json"), old).unwrap();
     let prefs = Prefs::load(&folder.0);
     // There's no 250 any more, and the next one up loses nothing.
-    let same = Prefs { days: 7, count: 500, pictures: false, ignore: vec![app("Notes")], paused: true, advanced: true, anchor: Some((100, 1390)), ..Prefs::default() };
+    let same = Prefs { days: 7, count: 500, pictures: false, ignore: vec![app("Notes")], paused: true, anchor: Some((100, 1390)), ..Prefs::default() };
     assert_eq!(prefs, same);
     assert!(prefs.keys && prefs.paste && !prefs.sounds && !prefs.hidden && !prefs.clear_after);
     prefs.save(&folder.0).unwrap();
@@ -1094,7 +1094,10 @@ fn settings_of_0_2_0_carry_over_and_the_new_ones_start_quiet() {
     assert!(now.as_object_mut().unwrap().remove("room") == Some(1024.into()));
     // Whoever chose the mouse keeps it.
     assert!(now.as_object_mut().unwrap().remove("at_text") == Some(true.into()) && prefs.at_mouse);
-    assert_eq!(now, serde_json::from_str::<serde_json::Value>(old).unwrap());
+    // Nothing is behind that switch any more.
+    let mut then: serde_json::Value = serde_json::from_str(old).unwrap();
+    assert!(then.as_object_mut().unwrap().remove("advanced").is_some());
+    assert_eq!(now, then);
     fs::write(folder.0.join("settings.json"), old.replace("\"sounds\":true", "\"sounds\":true,\"volume\":250")).unwrap();
     assert_eq!(Prefs::load(&folder.0).volume, 60);
 }

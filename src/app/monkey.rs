@@ -379,7 +379,7 @@ fn spoil(value: &mut serde_json::Value, dice: &mut Dice) {
 /// Someone wrote in the settings' file, or half of it is from another version.
 #[test]
 fn settings_with_nonsense_in_them_never_stop_it() {
-    let usual = Prefs { ignore: vec![demo::source("Mail"), demo::source("Studio")], paused: true, until: Some(NOW + 60), anchor: Some((3, 4)), advanced: true, sounds: true, sound_new: true, ..Prefs::default() };
+    let usual = Prefs { ignore: vec![demo::source("Mail"), demo::source("Studio")], paused: true, until: Some(NOW + 60), anchor: Some((3, 4)), sounds: true, sound_new: true, ..Prefs::default() };
     let usual = serde_json::to_value(&usual).unwrap();
     many(60, |start| {
         let mut dice = Dice::new(start);

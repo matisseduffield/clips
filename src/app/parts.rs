@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Id, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use popup::{
-    look::{BLUE, GREEN, PANEL, QUIET, RED, TEXT, bold, medium, white},
+    look::{BLUE, PANEL, QUIET, RED, TEXT, bold, medium, white},
     motion, paint,
 };
 use std::sync::Arc;
@@ -339,7 +339,7 @@ pub fn header(ui: &egui::Ui, rect: Rect, words: &str) -> bool {
     answer.clicked()
 }
 
-/// What's drawn on a row's tile.
+/// What's drawn in front of a row.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tile {
     Pause,
@@ -353,18 +353,8 @@ pub enum Tile {
 }
 
 impl Tile {
-    fn colour(self) -> Color32 {
-        match self {
-            Self::Pause => ORANGE,
-            Self::Play => GREEN,
-            Self::Bin | Self::Power => RED,
-            Self::Sliders => VIOLET,
-            Self::Windows | Self::Get => BLUE,
-        }
-    }
-
     fn draw(self, painter: &Painter, middle: Pos2) {
-        let ink = Color32::WHITE;
+        let ink = QUIET;
         let stroke = |points: &[(f32, f32)], wide: f32| {
             let points: Vec<Pos2> = points.iter().map(|(x, y)| middle + vec2(*x, *y)).collect();
             paint::line(painter, &points, false, wide, ink);
@@ -415,7 +405,7 @@ pub enum End<'a> {
     Page(&'a str),
 }
 
-/// A coloured tile with a drawing, words, and a switch or something else at the end.
+/// A drawing, words, and a switch or something else at the end.
 pub fn option(ui: &egui::Ui, rect: Rect, key: &str, words: &str, tile: Tile, end: End) -> bool {
     let id = Id::unique(("option", key));
     let answer = ui.interact(rect, id, Sense::click());
@@ -427,7 +417,6 @@ pub fn option(ui: &egui::Ui, rect: Rect, key: &str, words: &str, tile: Tile, end
     glow(painter, rect, 10, white(16), near(ctx, &answer));
     focused(painter, rect, 10, &answer);
     let square = Rect::from_center_size(rect.left_center() + vec2(6.0 + 13.0, 0.0), Vec2::splat(26.0));
-    painter.rect_filled(square, CornerRadius::same(7), tile.colour());
     tile.draw(painter, square.center());
     let edge = rect.right() - 6.0;
     let y = rect.center().y;

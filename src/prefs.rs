@@ -76,7 +76,6 @@ pub struct Prefs {
     pub trim: bool,
     /// Text keeps its bold, colours and links.
     pub style: bool,
-    pub advanced: bool,
     pub anchor: Option<(i32, i32)>,
     /// They're there, but couldn't be read yet. Until they are, these stand in for them and are never saved.
     #[serde(skip)]
@@ -113,7 +112,6 @@ impl Default for Prefs {
             to_top: true,
             trim: false,
             style: true,
-            advanced: false,
             anchor: None,
             unread: false,
         }
@@ -193,7 +191,6 @@ impl Prefs {
             to_top: switch("to_top", true),
             trim: switch("trim", false),
             style: switch("style", true),
-            advanced: switch("advanced", false),
             anchor: read(&all, "anchor").flatten(),
             unread: false,
         })
@@ -228,7 +225,7 @@ impl Prefs {
 
     /// Everything as it was at first, but for what protects something: the ignored programs, a pause, and what's kept out of pictures.
     pub fn reset(&self) -> Self {
-        Self { ignore: self.ignore.clone(), paused: self.paused, until: self.until, hidden: self.hidden, after: self.after, anchor: self.anchor, advanced: self.advanced, unread: self.unread, ..Self::default() }
+        Self { ignore: self.ignore.clone(), paused: self.paused, until: self.until, hidden: self.hidden, after: self.after, anchor: self.anchor, unread: self.unread, ..Self::default() }
     }
 
     /// The next size up, if there is one.

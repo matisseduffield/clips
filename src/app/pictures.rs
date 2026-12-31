@@ -390,8 +390,6 @@ fn moving_pictures() {
             strip("the end of a long page", &mut s, 1, 1, all);
             s.click(s.at("Privacy"));
             strip("another page", &mut s, 5, 3, all.with_min_x(192.0));
-            s.click(s.at("Advanced options"));
-            strip("advanced options", &mut s, 5, 3, all.with_min_x(192.0));
             s.click(s.at("History"));
             s.wait(0.5);
             s.click(s.at("Clear history"));
