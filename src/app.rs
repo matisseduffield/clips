@@ -46,6 +46,8 @@ mod pictures;
 mod tests;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What each version brought. The newest is on the About page.
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 const MARGIN: f32 = 8.0;
 /// As wide as everything in it.
 const INSIDE: f32 = WIDTH - 2.0 * MARGIN;
