@@ -386,9 +386,7 @@ fn escape_goes_back_one_step_at_a_time() {
     s.key(Key::Escape);
     assert!(!s.app.had_focus || s.app.shown.is_empty() || s.focused);
     s.open(true);
-    s.press("Clear history");
-    s.key(Key::Escape);
-    assert_eq!(s.app.page, Page::Menu);
+    assert_eq!(s.words(), ["Pause", "Settings", "Quit"]);
     s.press("Settings");
     assert_eq!(s.size(), settings::SETTINGS);
     s.press("Privacy");
@@ -465,7 +463,7 @@ fn started_with_windows_it_stays_away() {
     s.app.stay_away();
     PLACED.set(0);
     s.wait(1.0);
-    for event in [Event::Due, Event::Locked, Event::Middle, Event::Closed] {
+    for event in [Event::Due, Event::Locked, Event::Closed] {
         s.tell.send(event).unwrap();
         s.wait(0.2);
     }
@@ -641,28 +639,6 @@ fn pausing_is_said_and_undone_in_one_press() {
     s.press("Resume");
     assert!(!s.app.engine.rules.lock().unwrap().paused && !s.has("Paused"));
     assert_eq!(s.size(), size);
-}
-
-#[test]
-fn clearing_asks_first_and_leaves_pinned_ones() {
-    let mut s = Screen::full(1.0);
-    s.open(true);
-    s.press("Clear history");
-    assert!(s.has("Clear history?") && s.has("Pinned copies stay."));
-    s.press("Keep it");
-    assert_eq!((s.app.page, s.clips().len()), (Page::Menu, 15));
-    s.press("Clear history");
-    let button = s.texts.iter().find(|(text, _)| text == "Clear").unwrap().1.center();
-    s.click(button);
-    s.wait(0.5);
-    assert_eq!((s.app.page, s.clips().len()), (Page::History, 1));
-    s.open(true);
-    s.press("Clear history");
-    s.press("Pinned ones too");
-    assert!(s.has("Everything goes"));
-    s.click(s.texts.iter().find(|(text, _)| text == "Clear").unwrap().1.center());
-    s.wait(0.5);
-    assert!(s.clips().is_empty() && s.has("Nothing copied yet"));
 }
 
 /// What's saved now, as the next start would find it.
@@ -1132,7 +1108,7 @@ fn what_it_takes_is_said_in_few_letters() {
 #[test]
 fn starting_with_windows_is_off_until_asked_for() {
     let mut s = Screen::full(1.0);
-    s.open(true);
+    s.settings(Section::General);
     assert!(!s.app.along);
     s.press("Start with Windows");
     assert!(s.app.along);
@@ -1309,7 +1285,7 @@ fn words_stay_inside_and_never_cross() {
         keeper.add(New::Files(vec!["C:\\".to_owned() + &"long ".repeat(40)]), demo::source("Files"), NOW).unwrap();
     });
     s.app.note = Some("Something went wrong with a name that goes on and on and on".into());
-    for page in [Page::History, Page::Menu, Page::Clear] {
+    for page in [Page::History, Page::Menu] {
         s.open(page != Page::History);
         s.app.page = page;
         s.point(row(1, 60.0));
@@ -1326,7 +1302,7 @@ fn words_stay_inside_and_never_cross() {
 #[test]
 fn nothing_moves_once_it_has_arrived() {
     let mut s = Screen::full(1.0);
-    for page in [Page::History, Page::Menu, Page::Clear] {
+    for page in [Page::History, Page::Menu] {
         s.open(page != Page::History);
         s.app.page = page;
         // The search box has a cursor that blinks, so it's the pages without one that have to be quite still.
@@ -2917,4 +2893,29 @@ fn the_log_starts_with_this_version() {
     let (version, line) = popup::links::newest(CHANGELOG).expect("CHANGELOG.md has no newest version");
     assert_eq!(version, VERSION, "CHANGELOG.md doesn't have this version yet");
     assert!(line.chars().count() <= 60 && !line.contains(['*', '`', '[', '#']), "{line}");
+}
+
+#[test]
+fn the_wheel_opens_the_settings_wherever_it_was() {
+    // While it's closed, over the popup, over its menu, and over the popup as it's going.
+    for before in 0..4 {
+        let mut s = Screen::full(1.0);
+        if before > 0 {
+            s.open(before == 2);
+        }
+        if before == 3 {
+            s.app.close();
+        }
+        s.tell.send(Event::Middle).unwrap();
+        s.frame(Vec::new());
+        assert!(s.app.settings.is_some(), "{before}");
+        s.tell.send(Event::Shown).unwrap();
+        s.wait(1.0);
+        assert!(s.app.settings.is_some() && s.app.settings.as_ref().unwrap().section == Section::General, "{before}");
+        // Once more, and they stay on the page they're on.
+        s.app.settings.as_mut().unwrap().section = Section::About;
+        s.tell.send(Event::Middle).unwrap();
+        s.wait(1.0);
+        assert!(s.app.settings.is_some() && !(s.app.settings.as_ref().unwrap().section == Section::General), "{before}");
+    }
 }

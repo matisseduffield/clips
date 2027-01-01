@@ -20,6 +20,7 @@ use eframe::egui::{self, Color32, CornerRadius, Id, Key, Pos2, Rect, TextureHand
 use popup::{
     ending,
     look::{self, BLUE, QUIET, ROOM, TEXT, WIDTH, bold, medium, white},
+    menu::{self, Choice},
     motion, notice, paint,
     platform::{self, Event, Front, Origin, Picture, Place, Window},
 };
@@ -51,7 +52,7 @@ const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 const MARGIN: f32 = 8.0;
 /// As wide as everything in it.
 const INSIDE: f32 = WIDTH - 2.0 * MARGIN;
-/// A row of the menu, and a copy's in the history.
+/// A copy's row in the history.
 const OPTION: f32 = 38.0;
 
 /// How long the popup takes to go, in seconds. Half of what it takes to come.
@@ -66,7 +67,6 @@ pub enum Page {
     /// One copy, all of it.
     Copy,
     Menu,
-    Clear,
     /// What the new version brings.
     News,
 }
@@ -149,8 +149,6 @@ pub struct App {
     missed: Option<String>,
     /// How much all images together take, and how much they may. None if there are none.
     room: Option<(u64, u64)>,
-    /// Clearing takes the pinned ones too.
-    pinned_too: bool,
     /// Programs on the page of ignored ones.
     programs: Vec<Source>,
     /// The last question in the settings, which is still there while it fades.
@@ -314,7 +312,6 @@ impl App {
             note: None,
             missed: None,
             room: None,
-            pinned_too: false,
             programs: Vec::new(),
             asked: None,
             faces: HashMap::new(),
@@ -580,6 +577,12 @@ impl App {
 
     fn take_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
+            // The wheel leads to the settings as the menu does, without showing that.
+            let wheel = event == Event::Middle;
+            if wheel && self.settings.is_some() {
+                continue;
+            }
+            let event = if wheel { Event::Opened { menu: true, again: false } } else { event };
             match event {
                 Event::Opened { again, .. } | Event::Keyed { again } => {
                     let keyed = matches!(event, Event::Keyed { .. });
@@ -640,6 +643,9 @@ impl App {
                 #[cfg(not(feature = "demo"))]
                 Event::Asked(_) => {}
                 Event::Middle => {}
+            }
+            if wheel {
+                self.open_settings(ctx, settings::Section::General);
             }
         }
     }
@@ -842,11 +848,11 @@ impl App {
         if self.settings.is_some() {
             return settings::SETTINGS;
         }
-        let high = match self.page {
-            Page::History => self.history_high(),
-            page => self.page_high(page),
+        let sheet = match self.page {
+            Page::History => vec2(WIDTH, self.history_high()),
+            page => self.page_size(page),
         };
-        vec2(WIDTH, high) + Vec2::splat(2.0 * ROOM)
+        sheet + Vec2::splat(2.0 * ROOM)
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -877,7 +883,7 @@ impl App {
         }
         let whole = self.whole();
         let extra = self.extra(&ctx);
-        let all = Rect::from_min_size(Pos2::ZERO, whole + vec2(0.0, extra)).shrink(ROOM);
+        let all = Rect::from_min_size(pos2(menu::across(&ctx, whole.x), 0.0), whole + vec2(0.0, extra)).shrink(ROOM);
         let sheet = notice::beside(&ctx, all, extra);
         let asks = notice::card_at(&ctx, all);
         let (focused, escape, beside) = ctx.input(|i| {
@@ -935,7 +941,7 @@ impl App {
                         self.turn_to(&ctx, Page::History);
                     }
                 }
-                page => self.draw_page(ui, sheet, page),
+                Page::Menu => self.menu(ui, sheet),
             }
             if page == Page::History && self.page == Page::History && self.settings.is_none()
                 && let Some(answer) = notice::ask(ui, all, NAME, settings::mark)
@@ -991,7 +997,6 @@ impl App {
                 self.close();
             }
             Page::Copy => self.back_to_list(ctx),
-            Page::Clear => self.turn_to(ctx, Page::Menu),
             Page::News => self.turn_to(ctx, Page::History),
         }
     }

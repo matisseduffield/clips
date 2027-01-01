@@ -64,7 +64,7 @@ pub enum Event {
     Shown,
     /// It's to go, as its icon was clicked or its keys were pressed.
     Closed,
-    /// The icon was clicked with the wheel. Nothing opens.
+    /// The icon was clicked with the wheel: the settings are wanted, and aren't open yet.
     Middle,
     /// Windows was locked, went to sleep, or was handed to someone else.
     Locked,
@@ -926,6 +926,18 @@ fn clicked(shell: &Shell, menu: bool) {
     open(shell, menu);
 }
 
+/// The icon was clicked with the wheel: straight to the settings, or to the front with them if they're open.
+fn wheeled(shell: &Shell) {
+    if SPREAD.load(Relaxed) {
+        shell.window.show(false);
+        return;
+    }
+    // It may still be fading, and would be put away at the end of that.
+    LEAVING.store(false, Relaxed);
+    MENU.store(false, Relaxed);
+    (shell.tell)(Event::Middle);
+}
+
 fn open(shell: &Shell, menu: bool) {
     if SPREAD.load(Relaxed) {
         shell.window.show(false);
@@ -1245,7 +1257,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             WM_MOUSEMOVE => crate::run::soon(),
             WM_LBUTTONUP => clicked(shell, false),
             WM_RBUTTONUP => clicked(shell, true),
-            WM_MBUTTONUP => (shell.tell)(Event::Middle),
+            WM_MBUTTONUP => wheeled(shell),
             _ => {}
         },
         OPEN => open(shell, w == 1),
@@ -2331,6 +2343,20 @@ mod tests {
                 assert!(popup.visible() && IsIconic(hwnd) == 0 && MENU.load(Relaxed) && !SPREAD.load(Relaxed));
                 popup.hide();
                 HIDDEN_AT.store(0, Relaxed);
+            }
+
+            // The wheel brings open settings to the front, also minimised, and otherwise asks for them.
+            for how in [SW_SHOW, SW_MINIMIZE] {
+                popup.spread();
+                ShowWindow(hwnd, how);
+                go_on(&heard, Event::Shown, 300);
+                PostMessageW(tray_window(), TRAY, 0, WM_MBUTTONUP as LPARAM);
+                assert!(!go_on(&heard, Event::Middle, 300), "they're open");
+                assert!(popup.visible() && IsIconic(hwnd) == 0 && SPREAD.load(Relaxed));
+                popup.gather();
+                PostMessageW(tray_window(), TRAY, 0, WM_MBUTTONUP as LPARAM);
+                assert!(go_on(&heard, Event::Middle, 1000));
+                assert!(!popup.visible(), "that's for the app to do");
             }
         }
     }

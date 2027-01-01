@@ -232,12 +232,12 @@ fn pictures() {
             let mut s = full();
             s.open(true);
             save("18 menu", &s);
-            s.press("Clear history");
-            save("19 clear", &s);
-            s.press("Pinned ones too");
-            save("20 clear everything", &s);
-            s.key(Key::Escape);
+            s.point(s.at("Settings"));
+            s.wait(0.5);
+            save("19 menu, lit", &s);
             s.app.pause(true);
+            s.wait(0.1);
+            save("20 menu, paused", &s);
             s.open(false);
             save("24 paused", &s);
             s.app.note = Some("Another app is using the clipboard".into());

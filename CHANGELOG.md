@@ -1,5 +1,10 @@
 # What's new in Clips
 
+## 0.9.3 · 1 January 2027
+A smaller right-click menu
+- The icon's menu has Pause, Settings and Quit. Everything else is in the app itself
+- A middle click on the icon opens the settings
+
 ## 0.9.2 · 1 January 2027
 Clearer words, and a better first page
 - The empty list says what will show up there
