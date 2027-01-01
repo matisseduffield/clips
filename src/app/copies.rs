@@ -976,7 +976,7 @@ impl App {
         let searched = !self.table.typed.is_empty();
         let words = match self.table.tab {
             _ if searched => "Nothing found",
-            Tab::All => "Nothing copied yet",
+            Tab::All => history::NOTHING,
             Tab::Text => "No text yet",
             Tab::Links => "No links yet",
             Tab::Images => "No images yet",
@@ -984,7 +984,7 @@ impl App {
             Tab::Pinned => "Nothing pinned yet",
         };
         let (what, colour) = if searched { ("Clear search", parts::CHOSEN) } else if self.table.tab != Tab::All { ("Show all", BLUE) } else if self.prefs.paused { ("Resume", parts::ORANGE) } else { ("Add an example", BLUE) };
-        if history::empty_page(ui, area, words, colour, !searched, &[(what, parts::Kind::Quiet)]).is_none() {
+        if history::empty_page(ui, area, words, if words == history::NOTHING { history::HERE } else { "" }, colour, !searched, &[(what, parts::Kind::Quiet)]).is_none() {
             return;
         }
         match what {

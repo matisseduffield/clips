@@ -469,7 +469,7 @@ impl App {
     fn privacy_inside(&mut self, ui: &egui::Ui, room: Rect) -> f32 {
         let ctx = ui.ctx().clone();
         let hero = Rect::from_min_size(room.min, vec2(room.width(), 92.0));
-        hero_card(ui.painter(), hero, LEAF, Icon::Lock, "Encrypted", "Only on this PC");
+        hero_card(ui.painter(), hero, LEAF, Icon::Lock, "Encrypted", "Kept on this PC");
         let mut panes = Panes::new(ui, room, hero.bottom() + panes::GAP);
         panes.left("Not saved", |rows| {
             if self.prefs.paused {
@@ -498,7 +498,7 @@ impl App {
                 self.turn_page(&ctx);
             }
             let on = AFTER.iter().position(|after| *after == self.prefs.after).unwrap_or(0);
-            if let Some(at) = rows.choose(Icon::Shield, "Skip after Stash or Swap", &["2 s", "5 s", "10 s", "30 s"], Some(on)).filter(|at| *at != on) {
+            if let Some(at) = rows.choose(Icon::Shield, "Skip copies after Stash or Swap", &["2 s", "5 s", "10 s", "30 s"], Some(on)).filter(|at| *at != on) {
                 self.prefs.after = AFTER[at];
                 self.changed();
             }
@@ -649,12 +649,12 @@ impl App {
         } else {
             pressed = pressed.or(popup::links::news(ui, line_at(0.0, popup::links::NEWS), NAME, CHANGELOG));
         }
-        if switch > 0.0 && notice::switches(ui, line_at(114.0 - less, notice::SWITCHES), &self.updates, "While it’s closed") {
+        if switch > 0.0 && notice::switches(ui, line_at(114.0 - less, notice::SWITCHES), &self.updates, "When you’re not using it") {
             self.sound(Sound::Switch);
         }
         let rect = line_at(114.0 - less + switch, LINE);
         card(painter, rect);
-        if line(ui, rect, &Line { icon: Icon::Folder, words: "Files", end: End::More, below: false }).clicked() {
+        if line(ui, rect, &Line { icon: Icon::Folder, words: "Show its files", end: End::More, below: false }).clicked() {
             careful::show_folder(&self.engine.folder);
         }
         if let Some(address) = pressed {

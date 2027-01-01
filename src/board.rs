@@ -158,7 +158,7 @@ impl Skip {
     /// What to tell about a copy that someone may be waiting for. None if they'd expect it to be left alone.
     pub fn news(self) -> Option<String> {
         match self {
-            Self::Near(name) => Some(format!("{name} was open. Copy it again")),
+            Self::Near(name) => Some(format!("Not kept, as {name} was open")),
             Self::Unsure | Self::Busy => Some("Missed one. Copy it again".into()),
             Self::TooBig => Some("One copy was too big".into()),
             Self::Private | Self::Ignored | Self::Ours | Self::Nothing => None,

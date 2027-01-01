@@ -141,7 +141,7 @@ fn another_programs_copy_is_left_alone_near_a_secret_keeper_and_said_so() {
     left_alone(&[(Format::Text, &words)], Who::Nobody, &[stash(), notes()], Skip::Ignored);
     left_alone(&[(Format::Text, &words)], stash(), &[notes()], Skip::Ignored);
     left_alone(&[(Format::Text, &words)], notes(), &[notes(), stash()], Skip::Ignored);
-    assert_eq!(Skip::Near("Stash").news().as_deref(), Some("Stash was open. Copy it again"));
+    assert_eq!(Skip::Near("Stash").news().as_deref(), Some("Not kept, as Stash was open"));
     for quiet in [Skip::Private, Skip::Ignored, Skip::Ours, Skip::Nothing] {
         assert_eq!(quiet.news(), None);
     }

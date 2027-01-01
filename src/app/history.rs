@@ -17,7 +17,7 @@ const AROUND: f32 = TITLE + MARGIN + SEARCH + EDGE;
 /// Pictures, in the list and in the grid.
 const PICTURE: f32 = 96.0;
 /// The list is never lower than what its empty page needs.
-const LEAST: f32 = 4.0 * OPTION;
+const LEAST: f32 = 4.0 * OPTION + 20.0;
 /// The line under the list: paused, or something that went wrong.
 const NOTE: f32 = 36.0;
 /// Words to press. The usual blue is too dark for letters.
@@ -617,13 +617,14 @@ impl App {
         let (words, press, colour) = match self.filter {
             _ if searched => ("Nothing found", "Clear search", CHOSEN),
             Filter::All if self.prefs.paused => ("Paused", "Resume", ORANGE),
-            Filter::All => ("Nothing copied yet", "Add an example", BLUE),
+            Filter::All => (NOTHING, "Add an example", BLUE),
             Filter::Text => ("No text yet", "Show all", BLUE),
             Filter::Links => ("No links yet", "Show all", VIOLET),
             Filter::Images => ("No images yet", "Show all", GREEN),
             Filter::Files => ("No files yet", "Show all", ORANGE),
         };
-        if empty_page(ui, list, words, colour, !searched, &[(press, Kind::Quiet)]).is_none() {
+        let under = if words == NOTHING { HERE } else { "" };
+        if empty_page(ui, list, words, under, colour, !searched, &[(press, Kind::Quiet)]).is_none() {
             return;
         }
         if searched {
@@ -698,18 +699,18 @@ impl App {
     pub(super) fn draw_broken(&mut self, ui: &egui::Ui, sheet: Rect, why: &Broken) {
         let buttons: &[(&str, Kind)] = match why {
             Broken::Damaged { spare: true } => &[("Go back to last save", Kind::Main), ("Start new", Kind::Quiet)],
-            Broken::Damaged { .. } | Broken::Key => &[("Start new", Kind::Main)],
+            Broken::Damaged { .. } | Broken::Key => &[("Set it aside, start new", Kind::Main)],
             _ => &[("Close", Kind::Quiet)],
         };
         let words = self.note.clone().unwrap_or_else(|| why.to_string());
-        let Some(at) = empty_page(ui, sheet.shrink(MARGIN), &words, ORANGE, false, buttons) else { return };
+        let Some(at) = empty_page(ui, sheet.shrink(MARGIN), &words, "", ORANGE, false, buttons) else { return };
         match buttons[at].0 {
             "Close" => {
                 self.give_back();
                 self.close();
             }
             press => {
-                self.note = self.engine.repair(press != "Start new", &self.prefs).err();
+                self.note = self.engine.repair(press == "Go back to last save", &self.prefs).err();
                 self.refresh();
                 self.settle_height();
             }
@@ -743,13 +744,18 @@ pub(super) fn bar(sheet: Rect) -> Rect {
     Rect::from_min_max(pos2(sheet.left() + EDGE, sheet.bottom() - EDGE - SEARCH), sheet.max - Vec2::splat(EDGE))
 }
 
+pub(super) const NOTHING: &str = "Nothing copied yet";
+/// For someone who opens it before they copied anything.
+pub(super) const HERE: &str = "What you copy shows up here";
+
 /// A drawing, a few words and buttons, all in the middle. Gives back which was pressed.
-pub(super) fn empty_page(ui: &egui::Ui, area: Rect, words: &str, colour: Color32, glad: bool, buttons: &[(&str, Kind)]) -> Option<usize> {
-    let (drawing, gap, line, high) = (50.0, 14.0, 18.0, 32.0);
+pub(super) fn empty_page(ui: &egui::Ui, area: Rect, words: &str, under: &str, colour: Color32, glad: bool, buttons: &[(&str, Kind)]) -> Option<usize> {
+    let (drawing, gap, line, high) = (50.0, 14.0, if under.is_empty() { 18.0 } else { 38.0 }, 32.0);
     let all = drawing + gap + line + gap + high;
     let (x, top) = (area.center().x, motion::near(ui.ctx(), area.center().y - all / 2.0));
     friend(ui.painter(), pos2(x, top + drawing / 2.0), colour, glad);
-    write_mid(ui.painter(), pos2(x, top + drawing + gap + line / 2.0), words, bold(14.0), area.width() - 16.0, TEXT);
+    write_mid(ui.painter(), pos2(x, top + drawing + gap + 9.0), words, bold(14.0), area.width() - 16.0, TEXT);
+    write_mid(ui.painter(), pos2(x, top + drawing + gap + 29.0), under, medium(13.0), area.width() - 16.0, QUIET);
     let wide: Vec<f32> = buttons.iter().map(|(words, _)| button_width(ui.painter(), words)).collect();
     let mut left = motion::near(ui.ctx(), x - (wide.iter().sum::<f32>() + MARGIN * (buttons.len() - 1) as f32) / 2.0);
     let mut pressed = None;

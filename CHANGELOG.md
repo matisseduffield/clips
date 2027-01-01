@@ -1,5 +1,11 @@
 # What's new in Clips
 
+## 0.9.2 · 1 January 2027
+Clearer words, and a better first page
+- The empty list says what will show up there
+- When a copy isn't kept because Stash or Swap was open, it says so
+- Plainer names in the settings
+
 ## 0.9.1 · 1 January 2027
 New About page, with links and what's new
 - Buttons to the website, the source code and an address to write to

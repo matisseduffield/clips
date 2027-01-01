@@ -1069,7 +1069,7 @@ fn a_pause_ends_by_itself() {
 fn the_rest_of_privacy_works() {
     let mut s = Screen::full(1.0);
     s.settings(Section::Privacy);
-    assert!(s.has("Encrypted") && s.has("Only on this PC"));
+    assert!(s.has("Encrypted") && s.has("Kept on this PC"));
     s.press("Hide from screenshots");
     assert!(HIDDEN.get() && saved(&s).hidden);
     s.app.hide = |_, _| false;
@@ -1158,7 +1158,7 @@ fn a_damaged_history_says_so_and_goes_back() {
     assert!(s.has("From before"), "{:?}", s.words());
     let mut s = Screen::start(1.0, spoil(true));
     assert!(!s.has("Go back"));
-    s.press("Start new");
+    s.press("Set it aside, start new");
     assert!(s.has("Nothing copied yet"));
     assert_eq!(std::fs::read_dir(clips::vault::aside(&s.folder)).unwrap().count(), 1);
 }
@@ -1215,14 +1215,14 @@ fn a_copy_that_was_left_out_is_said_once() {
     let miss = |s: &Screen, at| *s.app.engine.missed.lock().unwrap() = Some((Skip::Near("Stash"), at));
     miss(&s, NOW - 60);
     s.open(false);
-    assert!(s.has("Stash was open. Copy it again"));
+    assert!(s.has("Not kept, as Stash was open"));
     s.press("OK");
-    assert!(!s.has("Stash was open. Copy it again"));
+    assert!(!s.has("Not kept, as Stash was open"));
     s.open(false);
-    assert!(!s.has("Stash was open. Copy it again"));
+    assert!(!s.has("Not kept, as Stash was open"));
     miss(&s, NOW - 601);
     s.open(false);
-    assert!(!s.has("Stash was open. Copy it again"), "nobody's looking for it any more");
+    assert!(!s.has("Not kept, as Stash was open"), "nobody's looking for it any more");
 }
 
 /// So little room that the images there take this part of it.
@@ -1694,7 +1694,7 @@ fn on_a_small_screen_all_of_the_settings_can_be_reached() {
     s.most = vec2(960.0, 492.0);
     s.app.prefs = Prefs { sounds: true, ..Prefs::default() };
     let window = Rect::from_min_size(Pos2::ZERO, vec2(settings::SETTINGS.x, 492.0));
-    for (section, last) in [(Section::General, "Reset settings"), (Section::History, "Remove extra spaces"), (Section::Privacy, "Skip after Stash"), (Section::About, "Files"), (Section::Privacy, "Skip after Stash")] {
+    for (section, last) in [(Section::General, "Reset settings"), (Section::History, "Remove extra spaces"), (Section::Privacy, "Skip copies after Stash"), (Section::About, "Show its files"), (Section::Privacy, "Skip copies after Stash")] {
         s.settings(section);
         assert!(window.shrink(14.0).contains(s.at("About")), "About is cut off");
         assert!(!s.has("Quit"), "that's in the menu of the icon");
