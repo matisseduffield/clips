@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[<img src="docs/get-windows.webp" width="276" alt="Download for Windows 10 and 11">](https://github.com/matisseduffield/clips/releases/latest/download/Clips.exe)[<img src="docs/get-linux.webp" width="276" alt="Get it for Linux. New">](https://github.com/matisseduffield/clips/releases/tag/linux-v0.10.0)
+[<img src="docs/get-windows.webp" width="276" alt="Download for Windows 10 and 11">](https://github.com/matisseduffield/clips/releases/latest/download/Clips.exe)[<img src="docs/get-linux.webp" width="276" alt="Get it for Linux. New">](https://github.com/matisseduffield/clips/releases/tag/linux-v0.10.1)
 
 </div>
 
@@ -26,10 +26,10 @@ Press **Windows + V** and everything you've copied opens right where you're typi
 | | File | Works on |
 |---|---|---|
 | **Windows** | [Clips.exe](https://github.com/matisseduffield/clips/releases/latest/download/Clips.exe) | Windows 10 and 11. One file, nothing to install |
-| **Linux** | [Clips-0.10.0.deb](https://github.com/matisseduffield/clips/releases/download/linux-v0.10.0/Clips-0.10.0.deb) | Ubuntu 22.04, Mint 21, Debian 12 and newer, on a 64-bit PC |
-| | [Clips-0.10.0-linux.tar.gz](https://github.com/matisseduffield/clips/releases/download/linux-v0.10.0/Clips-0.10.0-linux.tar.gz) | Other Linux, 64-bit. Unpack it and start `clips` |
+| **Linux** | [Clips-0.10.1.deb](https://github.com/matisseduffield/clips/releases/download/linux-v0.10.1/Clips-0.10.1.deb) | Ubuntu 22.04, Mint 21, Debian 12 and newer, on a 64-bit PC |
+| | [Clips-0.10.1-linux.tar.gz](https://github.com/matisseduffield/clips/releases/download/linux-v0.10.1/Clips-0.10.1-linux.tar.gz) | Other Linux, 64-bit. Unpack it and start `clips` |
 
-**Linux is new.** It was tried on virtual desktops, but not on a real Linux PC yet. On Wayland you may have to paste a pick with Ctrl + V yourself. [More about it](https://github.com/matisseduffield/clips/releases/tag/linux-v0.10.0)
+**Linux is new.** It was tried on virtual desktops, but not on a real Linux PC yet. On Wayland you may have to paste a pick with Ctrl + V yourself. [More about it](https://github.com/matisseduffield/clips/releases/tag/linux-v0.10.1)
 
 On Windows, [Kit](https://github.com/matisseduffield/kit) gets all the apps in one go and keeps them new.
 

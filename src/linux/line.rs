@@ -231,6 +231,7 @@ pub(super) fn give(all: Given) -> bool {
     let before = COPIES.load(Relaxed);
     let went = if way::is_on() { way::give(all) } else {
         *lock(&GIVEN) = Some(all);
+        popup::platform::board_is_from(out.window);
         out.line.set_selection_owner(out.window, out.atom("CLIPBOARD"), x11rb::CURRENT_TIME).is_ok() && out.line.flush().is_ok()
     };
     // Heard of like any other copy, and by then it's there.
