@@ -272,6 +272,8 @@ impl App {
             for (at, height) in Height::ALL.into_iter().enumerate() {
                 if height_tile(ui, place(at).with_max_y(place(at).top() + PICTURE), height, self.prefs.height == height) && self.prefs.height != height {
                     self.prefs.height = height;
+                    // It says how high the popup is from now on, whatever it was pulled to.
+                    popup::pull::forget();
                     self.changed();
                 }
             }

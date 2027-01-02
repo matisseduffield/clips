@@ -9,7 +9,9 @@ const HEAD: f32 = 52.0;
 const EDGE: f32 = 10.0;
 const BUTTON: f32 = 38.0;
 /// As wide as the bar that was at the bottom.
-const CARD_WIDE: f32 = WIDTH - 2.0 * EDGE;
+fn card_wide() -> f32 {
+    pull::wide() - 2.0 * EDGE
+}
 const PAD: f32 = 14.0;
 /// The card is never higher than this.
 const MOST: f32 = 300.0;
@@ -46,7 +48,7 @@ impl Opened {
     }
 
     fn job(&self) -> egui::text::LayoutJob {
-        words_job(&self.words, CARD_WIDE - 2.0 * PAD)
+        words_job(&self.words, card_wide() - 2.0 * PAD)
     }
 }
 
@@ -105,8 +107,8 @@ impl App {
         let Some(mut opened) = self.keep(|keeper| keeper.get(&id).map(of)).flatten() else { return };
         let most = MOST.min(self.tall - HEAD - BUTTON - 2.0 * EDGE).max(2.0 * OPTION);
         if let Some(real) = opened.picture {
-            opened.card = (real.y * (CARD_WIDE / real.x).min(1.0)).clamp(96.0, most.max(96.0)).round();
-            opened.sharp = self.sharpen(ctx, &id, vec2(CARD_WIDE, MOST));
+            opened.card = (real.y * (card_wide() / real.x).min(1.0)).clamp(96.0, most.max(96.0)).round();
+            opened.sharp = self.sharpen(ctx, &id, vec2(card_wide(), MOST));
         } else {
             opened.tall = ctx.fonts_mut(|fonts| fonts.layout_job(opened.job())).size().y.ceil();
             opened.card = (opened.tall + 2.0 * PAD).min(most);
@@ -157,7 +159,7 @@ impl App {
             opened.texture = Some(ctx.load_texture("opened", dots, egui::TextureOptions::LINEAR));
             opened.sharp = None;
         }
-        let (id, card) = (opened.id.clone(), Rect::from_min_size(sheet.min + vec2(EDGE, HEAD), vec2(CARD_WIDE, opened.card)));
+        let (id, card) = (opened.id.clone(), Rect::from_min_size(sheet.min + vec2(EDGE, HEAD), vec2(card_wide(), opened.card)));
         let key = |key| ctx.input_mut(|i| i.consume_key(Default::default(), key));
         let (left, delete) = (key(Key::ArrowLeft), deletes(&ctx));
         let how = enter_as(&ctx);
@@ -173,7 +175,7 @@ impl App {
             return self.drop_opened(&ctx);
         }
         self.card(ui, sheet, card);
-        let row = Rect::from_min_size(card.left_bottom() + vec2(0.0, EDGE), vec2(CARD_WIDE, BUTTON));
+        let row = Rect::from_min_size(card.left_bottom() + vec2(0.0, EDGE), vec2(card_wide(), BUTTON));
         let address = self.opened.as_ref().and_then(|opened| opened.address.clone());
         // Only the window that Windows + V was pressed in ever gets a paste.
         let into = self.front.is_some();
@@ -182,7 +184,7 @@ impl App {
             (None, true) => Some(("Copy", Glyph::Copy)),
             (None, false) => None,
         };
-        let wide = if second.is_some() { (CARD_WIDE - MARGIN) / 2.0 } else { CARD_WIDE };
+        let wide = if second.is_some() { (card_wide() - MARGIN) / 2.0 } else { card_wide() };
         let first = if into { ("Paste", None) } else { ("Copy", Some(Glyph::Copy)) };
         if pill(ui, row.with_max_x(row.left() + wide), first.0, first.1, true) || enter {
             return self.take_and(id, how, true);
@@ -226,7 +228,7 @@ impl App {
             paint::line(painter, &[middle + vec2(2.0, -5.0), middle + vec2(-3.0, 0.0), middle + vec2(2.0, 5.0)], false, 1.7, ink);
         });
         let painter = ui.painter();
-        let room = CARD_WIDE - 30.0 - 2.0 * 32.0;
+        let room = card_wide() - 30.0 - 2.0 * 32.0;
         let x = sheet.left() + 40.0;
         write(painter, pos2(x, y - 8.0), cut(painter, &opened.from, bold(14.0), room, TEXT));
         let (second, ink) = self.note.as_ref().map_or_else(|| (ago_in_words(opened.at, (self.clock)()), QUIET), |note| (note.clone(), AMBER));

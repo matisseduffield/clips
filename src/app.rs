@@ -23,6 +23,7 @@ use popup::{
     menu::{self, Choice},
     motion, notice, paint,
     platform::{self, Event, Front, Origin, Picture, Place, Window},
+    pull::{self, Limits},
 };
 use std::{
     collections::HashMap,
@@ -50,8 +51,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// What each version brought. The newest is on the About page.
 const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 const MARGIN: f32 = 8.0;
+/// How wide the popup can be pulled.
+const WIDEST: f32 = 600.0;
+
 /// As wide as everything in it.
-const INSIDE: f32 = WIDTH - 2.0 * MARGIN;
+fn inside() -> f32 {
+    pull::wide() - 2.0 * MARGIN
+}
+
 /// A copy's row in the history.
 const OPTION: f32 = 38.0;
 
@@ -132,6 +139,9 @@ pub struct App {
     opened: Option<opened::Opened>,
     /// How high the list is. Decided when the popup opens, so that nothing moves while someone's typing.
     high: f32,
+    /// The same while nobody has pulled the popup, and what it would take to show everything.
+    itself: f32,
+    most: f32,
     scroll: f32,
     /// The row the arrow keys are on.
     chosen: Option<usize>,
@@ -211,6 +221,7 @@ impl App {
         let folder = platform::data_folder();
         #[cfg(feature = "demo")]
         let folder = demo::folder();
+        pull::remember(&folder);
         #[cfg_attr(not(feature = "demo"), allow(unused_mut))]
         let mut prefs = Prefs::load(&folder);
         #[cfg(feature = "demo")]
@@ -303,6 +314,8 @@ impl App {
             broken: None,
             opened: None,
             high: 0.0,
+            itself: 0.0,
+            most: 0.0,
             scroll: 0.0,
             chosen: None,
             by_hand: false,
@@ -328,7 +341,7 @@ impl App {
             icon: win::icon,
             play: platform::play,
             focus: platform::has_focus,
-            place: |window, size| window.place(Some(size)),
+            place: pull::place,
             visible: Window::visible,
             whence: Window::origin,
             back: platform::hand_back,
@@ -653,6 +666,7 @@ impl App {
     /// Opened afresh: the whole history from the top.
     fn begin(&mut self, ctx: &egui::Context, page: Page) {
         self.tall = self.free as f32 / ctx.pixels_per_point();
+        pull::begin(&ctx, WIDEST);
         self.search.zeroize();
         ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(history::search_box()));
         self.filter = Filter::All;
@@ -824,6 +838,7 @@ impl App {
     }
 
     fn put_away(&mut self) {
+        pull::let_go();
         self.had_focus = false;
         self.shift = history::Shift::default();
         self.picked = None;
@@ -849,7 +864,7 @@ impl App {
             return settings::SETTINGS;
         }
         let sheet = match self.page {
-            Page::History => vec2(WIDTH, self.history_high()),
+            Page::History => vec2(pull::wide(), self.history_high()),
             page => self.page_size(page),
         };
         sheet + Vec2::splat(2.0 * ROOM)
@@ -859,6 +874,7 @@ impl App {
         let ctx = ui.ctx().clone();
         notice::drawn(&ctx);
         self.tall = self.free as f32 / ctx.pixels_per_point();
+        pull::begin(&ctx, WIDEST);
         if self.settings.is_some() {
             // Whatever the popup was doing.
             ctx.set_transform_layer(ui.layer_id(), TSTransform::IDENTITY);
@@ -878,16 +894,17 @@ impl App {
         } else {
             self.refresh();
         }
-        if self.unseen {
+        if self.unseen || pull::busy() {
             self.settle_height();
         }
         let whole = self.whole();
         let extra = self.extra(&ctx);
-        let all = Rect::from_min_size(pos2(menu::across(&ctx, whole.x), 0.0), whole + vec2(0.0, extra)).shrink(ROOM);
+        let window = whole + vec2(0.0, extra);
+        let all = Rect::from_min_size(pull::corner(&ctx, window).unwrap_or(pos2(menu::across(&ctx, whole.x), 0.0)), window).shrink(ROOM);
         let sheet = notice::beside(&ctx, all, extra);
         let asks = notice::card_at(&ctx, all);
         let (focused, escape, beside) = ctx.input(|i| {
-            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::History && notice::on_badge(&self.updates, sheet, at)) && !asks.is_some_and(|card| card.contains(at)));
+            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::History && pull::holds(i, sheet, at)) && !(self.page == Page::History && notice::on_badge(&self.updates, sheet, at)) && !asks.is_some_and(|card| card.contains(at)));
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
         // Clicking anywhere else closes it, on the shadow too.
@@ -942,6 +959,9 @@ impl App {
                     }
                 }
                 Page::Menu => self.menu(ui, sheet),
+            }
+            if page == Page::History && self.page == Page::History && self.settings.is_none() && self.broken.is_none() && !self.leaving {
+                pull::edges(ui, sheet, self.limits(), |at| notice::on_badge(&self.updates, sheet, at));
             }
             if page == Page::History && self.page == Page::History && self.settings.is_none()
                 && let Some(answer) = notice::ask(ui, all, NAME, settings::mark)

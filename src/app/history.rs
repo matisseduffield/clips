@@ -74,14 +74,30 @@ impl Shift {
     }
 }
 
+/// How high a picture is among the other copies. Wider it's higher too, or only a stripe of it could be seen.
+fn strip() -> f32 {
+    (PICTURE + 0.2 * (pull::wide() - WIDTH)).round()
+}
+
+/// How many images are side by side.
+pub(super) fn columns() -> usize {
+    ((inside() + MARGIN) / (140.0 + MARGIN)) as usize
+}
+
 /// Where everything goes, from the top of the list, and how high it is altogether. Text rows touch, as their highlight fills them.
 /// Around pictures there's as much room as between everything else.
 fn places(shown: &[Shown], grid: bool) -> (Vec<Rect>, f32) {
+    places_with(shown, grid, strip())
+}
+
+/// The same with pictures this high.
+fn places_with(shown: &[Shown], grid: bool, strip: f32) -> (Vec<Rect>, f32) {
     let (mut all, mut y) = (Vec::with_capacity(shown.len()), 0.0);
     if grid {
-        let wide = (INSIDE - MARGIN) / 2.0;
+        let many = columns();
+        let wide = (inside() - MARGIN * (many - 1) as f32) / many as f32;
         for at in 0..shown.len() {
-            let corner = pos2((at % 2) as f32 * (wide + MARGIN), (at / 2) as f32 * (PICTURE + MARGIN));
+            let corner = pos2((at % many) as f32 * (wide + MARGIN), (at / many) as f32 * (PICTURE + MARGIN));
             all.push(Rect::from_min_size(corner, vec2(wide, PICTURE)));
         }
         return (all.clone(), all.last().map_or(0.0, |last| last.bottom()));
@@ -95,8 +111,8 @@ fn places(shown: &[Shown], grid: bool) -> (Vec<Rect>, f32) {
                 _ => MARGIN / 2.0,
             };
         }
-        let high = if picture(at) { PICTURE } else { OPTION };
-        all.push(Rect::from_min_size(pos2(0.0, y), vec2(INSIDE, high)));
+        let high = if picture(at) { strip } else { OPTION };
+        all.push(Rect::from_min_size(pos2(0.0, y), vec2(inside(), high)));
         y += high;
     }
     (all, y)
@@ -114,7 +130,7 @@ impl App {
     /// From the list as it's seen now to this one.
     pub(super) fn shift_to(&self, next: &[Shown], was: Filter, is: Filter) -> Shift {
         let kind = was != is;
-        let view = Rect::from_min_size(pos2(0.0, self.scroll), vec2(INSIDE, self.high));
+        let view = Rect::from_min_size(pos2(0.0, self.scroll), vec2(inside(), self.high));
         let old = places(&self.shown, was == Filter::Images).0;
         let now: Vec<From> = self.shown.iter().zip(&old).map(|(shown, place)| self.shift.place(&shown.id, *place)).map(|(place, there)| From { place, there }).collect();
         let mut gone: Vec<(Shown, From)> = self.shift.gone.iter().map(|(shown, from)| (shown.clone(), From { there: self.shift.left(*from), ..*from })).filter(|(_, from)| from.there > 0.0).collect();
@@ -166,9 +182,9 @@ impl App {
     /// The list is as high as the whole history needs, and stays so while it's searched.
     pub(super) fn settle_height(&mut self) {
         let rest = AROUND + MARGIN + NOTE;
-        let (places, all) = places(&self.shown, false);
+        // Whatever it was pulled to: a side that's pulled changes nothing about how high it is.
+        let (places, all) = places_with(&self.shown, false, PICTURE);
         let wish = all.clamp(LEAST, self.prefs.height.rows() * OPTION);
-        platform::wish(AROUND + wish);
         self.high = wish.min((self.tall - rest).max(2.0 * OPTION));
         // A sliver of the next row says nothing and looks like a gap, so it ends with the last whole one. Half a picture is fine.
         if let Some(whole) = places.iter().map(Rect::bottom).filter(|end| *end <= self.high).last()
@@ -177,6 +193,22 @@ impl App {
         {
             self.high = whole;
         }
+        self.itself = self.high;
+        let all = places_with(&self.shown, false, strip()).1;
+        if pull::is_high() {
+            // Another kind that's chosen may have less in it, and the popup stays as it is then.
+            self.most = all.max(if pull::busy() { self.most } else { 0.0 }).max(self.high);
+            self.high = pull::high(AROUND + self.itself, AROUND + self.most) - AROUND;
+        } else if !pull::busy() || self.most < all {
+            self.most = all.max(self.high);
+        }
+        platform::wish(AROUND + wish.max(self.high));
+    }
+
+    /// How small and how big the popup can be pulled: until all there is can be seen.
+    pub(super) fn limits(&self) -> Limits {
+        let more = if self.noted() { MARGIN + NOTE } else { 0.0 };
+        Limits { least: vec2(WIDTH, AROUND + self.itself + more), most: vec2(WIDEST, AROUND + self.most + more) }
     }
 
     fn noted(&self) -> bool {
@@ -209,7 +241,7 @@ impl App {
         let enter = self.keys(ui.ctx());
         let on = Filter::ALL.iter().position(|filter| *filter == self.filter).unwrap_or(0);
         // The words start where those of the copies do, and the gear ends where their times do.
-        let title = Rect::from_min_size(sheet.min + vec2(MARGIN + 10.0, 0.0), vec2(INSIDE - 20.0, TITLE));
+        let title = Rect::from_min_size(sheet.min + vec2(MARGIN + 10.0, 0.0), vec2(inside() - 20.0, TITLE));
         if let Some(at) = titles(ui, title, &Filter::ALL.map(Filter::name), on) {
             self.sort_by(ui.ctx(), Filter::ALL[at]);
         }
@@ -221,7 +253,7 @@ impl App {
         }
         let bar = bar(sheet);
         self.refresh();
-        let list = Rect::from_min_size(sheet.min + vec2(MARGIN, TITLE), vec2(INSIDE, self.list_high()));
+        let list = Rect::from_min_size(sheet.min + vec2(MARGIN, TITLE), vec2(inside(), self.list_high()));
         // Something lies between the list and the bar.
         let ends = self.noted() || self.metered();
         if std::mem::take(&mut self.shift.fresh) {
@@ -250,7 +282,7 @@ impl App {
         }
         if self.scroll > 0.0 {
             // Under the title it goes softly as well.
-            fade(ui.painter(), Rect::from_min_size(list.min - vec2(0.0, 1.0), vec2(INSIDE, 16.0)), PANEL, PANEL.gamma_multiply(0.0));
+            fade(ui.painter(), Rect::from_min_size(list.min - vec2(0.0, 1.0), vec2(inside(), 16.0)), PANEL, PANEL.gamma_multiply(0.0));
         }
         let blurs = self.behind_glass(ui.ctx(), ui.painter(), bar, list);
         self.search_field(ui, bar, &blurs);
@@ -259,7 +291,7 @@ impl App {
             self.refresh();
             return self.enter(how);
         }
-        let under = Rect::from_min_size(list.left_bottom() + vec2(0.0, MARGIN), vec2(INSIDE, NOTE));
+        let under = Rect::from_min_size(list.left_bottom() + vec2(0.0, MARGIN), vec2(inside(), NOTE));
         if self.noted() {
             self.draw_note(ui, under);
         } else if self.metered() {
@@ -313,7 +345,7 @@ impl App {
         if self.shown.is_empty() {
             return enter;
         }
-        let step = if grid && (down || up) { 2 } else { 1 };
+        let step = if grid && (down || up) { columns() } else { 1 };
         if down || up || right || left || page.is_some() || end.is_some() {
             let last = self.shown.len() - 1;
             let to = match (self.chosen, page, end) {
@@ -361,7 +393,7 @@ impl App {
     fn page_from(&self, at: usize, on: bool) -> usize {
         let grid = self.filter == Filter::Images;
         let places = places(&self.shown, grid).0;
-        let (last, step) = (places.len() - 1, if grid { 2 } else { 1 });
+        let (last, step) = (places.len() - 1, if grid { columns() } else { 1 });
         let high = self.list_high();
         let fits = |to: &usize| if on { places[*to].bottom() - places[at].top() <= high } else { places[at].bottom() - places[*to].top() <= high };
         // In the same column of the images.
@@ -392,7 +424,7 @@ impl App {
             let mut add = |rect, soft, colour, strength: f32| all.push(Blur { rect, soft, colour, strength: strength * there });
             match &shown.face {
                 Face::Line(first, then) => {
-                    let wide = cut_two(painter, (first, then), 13.0, INSIDE - 60.0).size().x;
+                    let wide = cut_two(painter, (first, then), 13.0, inside() - 60.0).size().x;
                     let line = |left: f32, wide: f32| Rect::from_min_size(pos2(left, rect.center().y - 4.0), vec2(wide, 8.0));
                     add(line(rect.left() + 10.0, wide), Vec2::splat(18.0), Color32::WHITE, 0.24);
                     add(line(rect.right() - 32.0, 22.0), Vec2::splat(18.0), Color32::WHITE, 0.14);
@@ -578,7 +610,7 @@ impl App {
             let time = cut(painter, when, medium(12.0), 60.0, QUIET);
             // As much room as the wider of the two needs, so the words don't move when one turns into the other.
             let end = time.size().x.max(14.0) + 12.0;
-            write(painter, pos2(rect.left() + 10.0, y), cut_two(painter, (first, then), 13.0, INSIDE - 20.0 - end));
+            write(painter, pos2(rect.left() + 10.0, y), cut_two(painter, (first, then), 13.0, inside() - 20.0 - end));
             let as_pin = if pinned { 1.0 } else { lit };
             if as_pin < 1.0 {
                 let start = pos2(motion::near(ctx, rect.right() - 10.0 - time.size().x), motion::near(ctx, y - time.size().y / 2.0));
@@ -600,7 +632,7 @@ impl App {
         let made = small.map(|small| {
             let (wide, high) = small.dimensions();
             // The strip of it that's in the list.
-            let seen = (wide * PICTURE as u32 / INSIDE as u32).clamp(1, high.max(1));
+            let seen = (wide * strip() as u32 / inside() as u32).clamp(1, high.max(1));
             let tones = shapes::smaller(&small, (0, (high - seen.min(high)) / 2, wide, seen.min(high)), (TONES.0 as u32, TONES.1 as u32));
             self.tones.insert(id.to_owned(), tones.pixels().map(|dot| Color32::from_rgba_unmultiplied(dot[0], dot[1], dot[2], dot[3])).collect());
             let dots = egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw());
@@ -654,7 +686,7 @@ impl App {
         };
         ui.painter().rect_filled(rect, CornerRadius::same(10), CARD);
         let wide = button_width(ui.painter(), press) - 8.0;
-        write(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), cut(ui.painter(), &words, medium(13.0), INSIDE - wide - 28.0, colour));
+        write(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), cut(ui.painter(), &words, medium(13.0), inside() - wide - 28.0, colour));
         if button(ui, Rect::from_min_size(rect.right_top() + vec2(-4.0 - wide, 4.0), vec2(wide, NOTE - 8.0)), press, Kind::Quiet) {
             if self.note.take().or_else(|| self.missed.take()).is_none() {
                 self.pause(false);

@@ -11,7 +11,7 @@ impl App {
     pub(super) fn page_size(&self, page: Page) -> Vec2 {
         match page {
             Page::Menu => menu::size(&self.in_menu(), &self.updates),
-            Page::Copy => vec2(WIDTH, self.opened.as_ref().map_or(0.0, opened::Opened::high)),
+            Page::Copy => vec2(pull::wide(), self.opened.as_ref().map_or(0.0, opened::Opened::high)),
             _ => vec2(WIDTH, notice::PAGE),
         }
     }

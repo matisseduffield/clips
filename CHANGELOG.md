@@ -1,5 +1,11 @@
 # What's new in Clips
 
+## 0.10.0 · 2 January 2027
+Pull the popup bigger
+- Drag any edge of the popup to make it bigger. Two clicks on the edge bring it back
+- More room shows more copies, and whole lines and links
+- It keeps its size, and nothing changes until you pull it
+
 ## 0.9.3 · 1 January 2027
 A smaller right-click menu
 - The icon's menu has Pause, Settings and Quit. Everything else is in the app itself

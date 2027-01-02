@@ -2211,7 +2211,7 @@ fn what_goes_wrong_is_said_in_full() {
     let s = Screen::full(1.0);
     let painter = s.ctx.layer_painter(egui::LayerId::background());
     for words in ["Another app is using the clipboard", "Windows won’t report new copies", "Windows wouldn’t take that copy", "That image can’t be read any more", "That copy is gone", "Something went wrong", "No room for more pins", "The settings can’t be read yet", "Screenshots can show this", "Windows couldn’t lock the key."] {
-        let room = INSIDE - (parts::button_width(&painter, "OK") - 8.0) - 28.0;
+        let room = inside() - (parts::button_width(&painter, "OK") - 8.0) - 28.0;
         let wide = parts::cut(&painter, words, medium(13.0), f32::INFINITY, TEXT).size().x;
         assert!(wide <= room, "{words} is cut off: {wide} of {room}");
     }
