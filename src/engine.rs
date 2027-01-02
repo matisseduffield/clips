@@ -451,6 +451,6 @@ impl Worker {
         let all: Vec<(Format, &[u8])> = all.iter().map(|(format, bytes)| (*format, bytes.as_slice())).collect();
         self.board.read_first();
         let mut held = self.board.hold().ok_or("Another app is using the clipboard")?;
-        if held.put(&all) { Ok(()) } else { Err("Windows wouldn’t take that copy".into()) }
+        if held.put(&all) { Ok(()) } else { Err(popup::here("Windows wouldn’t take that copy", "That couldn’t be copied").into()) }
     }
 }

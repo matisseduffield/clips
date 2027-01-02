@@ -16,6 +16,11 @@ pub const MOST_PICTURE: usize = 200 * 1024 * 1024;
 /// Programs that hold passwords. Nothing from them is ever kept, and no setting changes that.
 pub const NEVER: [(&str, &str); 2] = [("stash.exe", "Stash"), ("swap.exe", "Swap")];
 
+/// Programs have no ending on Linux.
+pub fn is(exe: &str, file: &str) -> bool {
+    exe.trim_end_matches(".exe") == file.trim_end_matches(".exe")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
     Text,
@@ -140,14 +145,14 @@ impl Rules {
     /// The secret keepers also go by the name in their file's details, in case the file was called something else.
     fn ignores(&self, source: &Source) -> bool {
         let exe = source.exe();
-        self.ignore.contains(&exe) || NEVER.iter().any(|(file, name)| exe == *file || source.name.eq_ignore_ascii_case(name))
+        self.ignore.contains(&exe) || NEVER.iter().any(|(file, name)| is(&exe, file) || source.name.eq_ignore_ascii_case(name))
     }
 }
 
 /// Which of those whose copies are never kept this is.
 fn keeper(who: &Who) -> Option<&'static str> {
     let Who::App(source) = who else { return None };
-    NEVER.iter().find(|(file, name)| source.exe() == *file || source.name.eq_ignore_ascii_case(name)).map(|(_, name)| *name)
+    NEVER.iter().find(|(file, name)| is(&source.exe(), file) || source.name.eq_ignore_ascii_case(name)).map(|(_, name)| *name)
 }
 
 fn secret(who: &Who) -> bool {

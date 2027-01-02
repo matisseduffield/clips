@@ -18,8 +18,39 @@ pub fn patiently<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> 
 
 /// Whether another program has it open just now. Looks once and doesn't wait.
 pub fn is_held(path: &Path) -> bool {
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
-    matches!(fs::OpenOptions::new().read(true).share_mode(0).open(path), Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+    #[cfg(windows)]
+    return matches!(fs::OpenOptions::new().read(true).share_mode(0).open(path), Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)));
+    #[cfg(not(windows))]
+    fs::File::open(path).is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+}
+
+/// Opens it so that nobody else can have it meanwhile. None if someone has.
+pub fn only(path: &Path) -> io::Result<Option<fs::File>> {
+    let mut how = fs::OpenOptions::new();
+    how.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match patiently(|| how.share_mode(0).open(path)) {
+            Err(e) if e.raw_os_error() == Some(32) => Ok(None),
+            done => done.map(Some),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let file = how.open(path)?;
+        // One that's just ending takes a moment.
+        for wait in [10, 30, 60, 120, 250, 500, 0] {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(wait)),
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Writes beside the target, flushes, checks, then swaps it in: a crash leaves the old file or the new one, never half of one.

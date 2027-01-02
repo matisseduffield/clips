@@ -7,7 +7,7 @@ use crate::{
     vault::{self, Broken, Contents, Guard, Vault},
     win,
 };
-use std::{collections::HashSet, fs, os::windows::fs::OpenOptionsExt, path::{Path, PathBuf}};
+use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const DAY: u64 = 86_400;
@@ -60,13 +60,9 @@ pub struct Keeper {
 impl Keeper {
     /// If it says no, everything's still as it was.
     pub fn open(folder: &Path, guard: Box<dyn Guard>) -> Result<Self, (Broken, Box<dyn Guard>)> {
-        let hold = || -> std::io::Result<fs::File> {
-            fs::create_dir_all(folder)?;
-            fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(folder.join("in use"))
-        };
-        let only = match disk::patiently(hold) {
-            Ok(only) => only,
-            Err(e) if e.raw_os_error() == Some(32) => return Err((Broken::InUse, guard)),
+        let only = match disk::patiently(|| fs::create_dir_all(folder)).and_then(|()| disk::only(&folder.join("in use"))) {
+            Ok(Some(only)) => only,
+            Ok(None) => return Err((Broken::InUse, guard)),
             Err(e) => return Err((Broken::Io(e.to_string()), guard)),
         };
         match vault::open(folder, &*guard) {

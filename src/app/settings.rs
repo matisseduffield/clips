@@ -278,10 +278,10 @@ impl App {
                 }
             }
         });
-        panes.left("Windows + V", |rows| {
+        panes.left(popup::here("Windows + V", "Super + V"), |rows| {
             let on = self.prefs.keys && !self.keys_refused;
-            let refused = self.keys_refused.then_some(("Windows won’t share it", AMBER));
-            if rows.line(Icon::Sheets, "Open with Windows + V", refused, panes::End::Switch(on)).0.clicked() {
+            let refused = self.keys_refused.then_some((popup::here("Windows won’t share it", "The desktop uses it"), AMBER));
+            if rows.line(Icon::Sheets, popup::here("Open with Windows + V", "Open with Super + V"), refused, panes::End::Switch(on)).0.clicked() {
                 self.set_keys(!on);
             }
             rows.now_and_then("keys", on, |rows| {
@@ -299,8 +299,8 @@ impl App {
             });
         });
         panes.right(NAME, |rows| {
-            let refused = self.refused.then_some(("Windows refused that", AMBER));
-            if rows.line(Icon::Windows, "Start with Windows", refused, panes::End::Switch(self.along)).0.clicked() {
+            let refused = self.refused.then_some((popup::here("Windows refused that", "That didn’t work"), AMBER));
+            if rows.line(popup::here(Icon::Windows, Icon::Power), popup::here("Start with Windows", "Start when I sign in"), refused, panes::End::Switch(self.along)).0.clicked() {
                 self.flip_along();
             }
             if rows.switch(Icon::Sound, "Sounds", &mut self.prefs.sounds) {
@@ -517,7 +517,7 @@ impl App {
                     self.prefs.hidden ^= true;
                     self.changed();
                 } else {
-                    self.note = Some("Windows wouldn’t do that".into());
+                    self.note = Some(popup::here("Windows wouldn’t do that", "That didn’t work").into());
                 }
             }
         });
@@ -530,7 +530,7 @@ impl App {
         let from: Vec<Source> = self.keep(|keeper| keeper.clips().iter().map(|clip| clip.source.clone()).collect()).unwrap_or_default();
         for source in (self.running)().into_iter().chain(from) {
             let exe = source.exe();
-            let own = exe.is_empty() || source.name == NAME || NEVER.iter().any(|(file, _)| *file == exe);
+            let own = exe.is_empty() || source.name == NAME || NEVER.iter().any(|(file, _)| clips::board::is(&exe, file));
             if !own && !all.iter().any(|there| there.exe() == exe) {
                 all.push(source);
             }

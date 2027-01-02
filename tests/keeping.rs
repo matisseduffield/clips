@@ -210,6 +210,7 @@ fn only_one_copy_of_the_program_has_it_open() {
     open(&folder);
 }
 
+#[cfg(windows)]
 #[test]
 fn something_that_looks_at_its_files_for_a_moment_is_waited_for() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -536,7 +537,7 @@ fn windows_own_lock_works_for_a_made_up_key() {
 fn a_running_program_has_a_name() {
     let me = clips::win::program(std::process::id()).unwrap();
     // The name is from the file's details, which are the same for everything built here.
-    assert!(me.exe().starts_with("keeping") && me.name == "Clips", "{me:?}");
+    assert!(me.exe().starts_with("keeping") && (me.name == "Clips" || cfg!(target_os = "linux") && me.name.starts_with("Keeping")), "{me:?}");
     assert!(clips::win::program(0).is_none());
 }
 
@@ -793,6 +794,7 @@ fn state_of(engine: &Engine) -> Result<Vec<String>, Broken> {
 }
 
 /// An engine that couldn't open its history at the start, and what lets it.
+#[cfg(windows)]
 fn held_up(folder: &Folder, what: &str, prefs: &Prefs) -> (Engine, std::sync::mpsc::Receiver<()>, impl FnOnce() + use<>) {
     use std::os::windows::fs::OpenOptionsExt;
     let mut keeper = open(folder);
@@ -811,6 +813,7 @@ fn held_up(folder: &Folder, what: &str, prefs: &Prefs) -> (Engine, std::sync::mp
     })
 }
 
+#[cfg(windows)]
 #[test]
 fn a_history_that_is_held_up_at_the_start_is_tried_again() {
     for what in ["in use", "clips.dat", "key"] {
@@ -828,6 +831,7 @@ fn a_history_that_is_held_up_at_the_start_is_tried_again() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn starting_new_does_not_put_a_good_history_aside() {
     let folder = Folder::new();
@@ -838,6 +842,7 @@ fn starting_new_does_not_put_a_good_history_aside() {
     assert!(!vault::aside(&folder.0).exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn a_history_that_opens_late_is_still_cleared_if_that_was_chosen() {
     let folder = Folder::new();
@@ -891,6 +896,7 @@ fn settings_survive_and_when_in_doubt_it_is_paused() {
     assert_eq!(fs::read(folder.0.join("settings damaged.json")).unwrap(), b"nonsense");
 }
 
+#[cfg(windows)]
 #[test]
 fn settings_that_something_holds_on_to_are_not_taken_for_none() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1179,6 +1185,7 @@ fn windows_forgets_the_session_itself() {
     assert!(clips::win::Session(r"Software\Clips test that nobody made").is_new());
 }
 
+#[cfg(windows)]
 #[test]
 fn copies_that_cannot_be_kept_are_told_of_once() {
     let folder = Folder::new();

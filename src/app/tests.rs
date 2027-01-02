@@ -734,6 +734,7 @@ fn nothing_is_hidden_behind_another_switch() {
 }
 
 /// As happened if a backup held on to the file when Clips started: the usual settings were saved over the real ones, ignored apps and all.
+#[cfg(windows)]
 #[test]
 fn settings_that_cannot_be_read_yet_are_waited_for_and_never_saved_over() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1147,7 +1148,10 @@ fn a_history_that_was_held_up_is_there_the_next_time_it_opens() {
         let mut keeper = Keeper::open(folder, Box::new(Open)).map_err(|(why, _)| why).unwrap();
         (0..6).for_each(|n| drop(keeper.add(New::Text(format!("Row {n}")), demo::source("Notes"), engine::now()).unwrap()));
         drop(keeper);
+        #[cfg(windows)]
         keep.set(Some(std::fs::File::open(folder.join("in use")).unwrap()));
+        #[cfg(target_os = "linux")]
+        keep.set(Some(clips::disk::only(&folder.join("in use")).unwrap()));
     });
     assert!(s.has("The history is already open"));
     held.take();

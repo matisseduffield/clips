@@ -59,7 +59,7 @@ impl fmt::Display for Broken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Damaged { .. } => f.write_str("The history is damaged"),
-            Self::Key => f.write_str("Windows can’t unlock the history"),
+            Self::Key => f.write_str(popup::here("Windows can’t unlock the history", "The history can’t be unlocked")),
             Self::Newer => f.write_str("The history is from a newer version"),
             Self::InUse | Self::LetGo => f.write_str("The history is already open"),
             Self::Io(why) => write!(f, "The history couldn’t be read: {why}"),
@@ -242,7 +242,7 @@ impl Vault {
         let key = Zeroizing::new(random::<32>()?);
         let locked = guard.lock(&*key)?;
         if locked.len() > LONGEST_KEY || guard.unlock(&locked)?.as_slice() != key.as_slice() {
-            return Err("Windows couldn’t lock the key.".into());
+            return Err(popup::here("Windows couldn’t lock the key.", "The keyring couldn’t lock the key.").into());
         }
         let head = [&MAGIC[..], &[VERSION], &(locked.len() as u32).to_le_bytes(), &locked].concat();
         Ok(Self { key, head, seen: None })

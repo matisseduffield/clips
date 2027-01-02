@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 
@@ -21,7 +21,7 @@ static MEMORY: careful::Wiping = careful::Wiping(std::alloc::System);
 fn main() {
     let demo = demo();
     // Only the finished program listens to the real clipboard. One made for tests does nothing if it's started by mistake.
-    if cfg!(debug_assertions) && !demo {
+    if cfg!(debug_assertions) && cfg!(windows) && !demo {
         return;
     }
     platform::call_it(if demo { "ClipsDemo" } else { NAME });

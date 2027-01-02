@@ -1,4 +1,5 @@
 //! What happens to V. No key is really pressed and none is listened to, but for the one that's only for when it's asked for.
+#![cfg(windows)]
 use clips::keys::{Answer::{self, *}, Expected, Keys};
 
 /// Each press or release, the milliseconds since the last, and whether the Windows key was held.

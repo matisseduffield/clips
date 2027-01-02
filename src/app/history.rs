@@ -735,7 +735,9 @@ impl App {
             _ => &[("Close", Kind::Quiet)],
         };
         let words = self.note.clone().unwrap_or_else(|| why.to_string());
-        let Some(at) = empty_page(ui, sheet.shrink(MARGIN), &words, "", ORANGE, false, buttons) else { return };
+        // On Linux the key is in the desktop's keyring, which not every desktop has.
+        let (words, under) = if self.note.is_none() && matches!(why, Broken::Io(why) if why.contains("keyring")) { ("Clips needs a keyring", "Your desktop has none, or it’s closed") } else { (words.as_str(), "") };
+        let Some(at) = empty_page(ui, sheet.shrink(MARGIN), words, under, ORANGE, false, buttons) else { return };
         match buttons[at].0 {
             "Close" => {
                 self.give_back();

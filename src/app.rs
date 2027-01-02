@@ -239,7 +239,7 @@ impl App {
         #[cfg(feature = "demo")]
         let engine = Engine::start(folder, &prefs, Box::new(win::Dpapi) as Box<dyn Guard>, board, move || waker.request_repaint());
         if !demo && !win::watch(engine.jobs.clone(), engine.rules.clone(), engine.missed.clone()) {
-            *engine.trouble.lock().unwrap() = Some("Windows won’t report new copies".into());
+            *engine.trouble.lock().unwrap() = Some(popup::here("Windows won’t report new copies", "New copies can’t be heard of here").into());
         }
         let (tell, events) = mpsc::channel();
         let waker = cc.egui_ctx.clone();
