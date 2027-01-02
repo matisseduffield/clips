@@ -168,6 +168,10 @@ impl App {
         }
         self.sidebar(ui, all.with_max_x(SIDE));
         let Some(settings) = self.settings else { return };
+        #[cfg(target_os = "linux")]
+        if settings.section != Section::General {
+            self.stop_listening();
+        }
         let gone = motion::run(&ctx, page_turned(), motion::SMOOTH).map_or(1.0, |at| motion::glide(at / motion::SMOOTH));
         let room = Rect::from_min_max(pos2(SIDE, 0.0), all.max).shrink2(vec2(EDGE, INSET));
         // It comes up a little as it appears.
@@ -278,13 +282,20 @@ impl App {
                 }
             }
         });
-        panes.left(popup::here("Windows + V", "Super + V"), |rows| {
-            let on = self.prefs.keys && !self.keys_refused;
-            let refused = self.keys_refused.then_some((popup::here("Windows won’t share it", "The desktop uses it"), AMBER));
-            if rows.line(Icon::Sheets, popup::here("Open with Windows + V", "Open with Super + V"), refused, panes::End::Switch(on)).0.clicked() {
+        panes.left(if self.chooses { "Shortcut" } else { "Windows + V" }, |rows| {
+            // Where others can be chosen, the row with the keys says what's wrong with them.
+            let on = self.prefs.keys && (self.chooses || !self.keys_refused);
+            let refused = (self.keys_refused && !self.chooses).then_some(("Windows won’t share it", AMBER));
+            if rows.line(Icon::Sheets, if self.chooses { "Open with a shortcut" } else { "Open with Windows + V" }, refused, panes::End::Switch(on)).0.clicked() {
+                #[cfg(target_os = "linux")]
+                self.stop_listening();
                 self.set_keys(!on);
             }
             rows.now_and_then("keys", on, |rows| {
+                #[cfg(target_os = "linux")]
+                if self.chooses {
+                    self.shortcut_line(rows);
+                }
                 let on = usize::from(!self.prefs.paste);
                 if let Some(at) = rows.choose(Icon::Tick, "When I pick a copy", &["Paste it", "Copy it"], Some(on)).filter(|at| *at != on) {
                     self.prefs.paste = at == 0;
@@ -321,6 +332,66 @@ impl App {
             }
         });
         panes.bottom()
+    }
+
+    /// The keys that open it. Pressing it listens for others.
+    #[cfg(target_os = "linux")]
+    fn shortcut_line(&mut self, rows: &mut panes::Rows<'_>) {
+        const PRESS: &str = "Press the keys";
+        let (painter, ctx) = (rows.ui().painter(), rows.ui().ctx());
+        let heard = self.listening.as_ref().map(|heard| heard.try_recv());
+        match heard {
+            None | Some(Err(mpsc::TryRecvError::Empty)) => {}
+            Some(Ok(Some(keys))) => {
+                if keys::allowed(keys) {
+                    self.prefs.shortcut = Some(keys);
+                    self.changed();
+                } else {
+                    self.note = Some("Use Super, or two of Ctrl, Alt and Shift".into());
+                }
+                self.stop_listening();
+            }
+            Some(_) => self.stop_listening(),
+        }
+        let says = keys::says(keys::wanted(self.prefs.shortcut));
+        let wide = layout(painter, PRESS, bold(12.5), 200.0, TEXT).size().x + 22.0;
+        let listening = self.listening.is_some();
+        let end = if listening { panes::End::Own(PRESS, wide) } else { panes::End::Own(&says, panes::keys_width(painter, &says)) };
+        let under = if self.keys_refused && !listening {
+            Some(("Something else uses it", AMBER))
+        } else if keys::only_by_hand() {
+            Some(("Add it in the desktop’s settings", QUIET))
+        } else {
+            None
+        };
+        let (answer, rect) = rows.line_as(Id::unique("shortcut"), Icon::Keys, "Keys", under, end);
+        let right = rect.right_center() - vec2(13.0, 0.0);
+        if listening {
+            let pill = Rect::from_min_max(right - vec2(wide, 13.0), right + vec2(0.0, 13.0));
+            painter.rect(pill, round(8.0), BLUE.gamma_multiply(0.22), Stroke::new(1.0, BLUE), StrokeKind::Inside);
+            write_mid(painter, pill.center(), PRESS, bold(12.5), wide, TEXT);
+        } else {
+            panes::keys(painter, right, &says, TEXT);
+        }
+        if answer.clicked() {
+            if listening {
+                self.stop_listening();
+            } else {
+                // Meanwhile the old ones are keys like any other.
+                (self.keys)(false, keys::wanted(self.prefs.shortcut));
+                self.listening = Some((self.listen)(ctx.clone()));
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// From here on the keys that were chosen count again.
+    #[cfg(target_os = "linux")]
+    pub(super) fn stop_listening(&mut self) {
+        if self.listening.take().is_some() {
+            keys::stop_asking();
+            self.set_keys(self.prefs.keys);
+        }
     }
 
     /// How loud, with a button to hear them all.

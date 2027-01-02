@@ -78,6 +78,10 @@ pub enum Page {
     News,
 }
 
+/// The keys that were pressed, once they have been. None if it was called off.
+#[cfg(target_os = "linux")]
+type Heard = mpsc::Receiver<Option<keys::Combo>>;
+
 /// One copy as it's shown.
 #[derive(Clone)]
 struct Shown {
@@ -177,7 +181,13 @@ pub struct App {
     start: fn(bool) -> Result<(), String>,
     starts: fn() -> bool,
     /// The rest of what only happens on a real PC.
-    keys: fn(bool) -> bool,
+    keys: fn(bool, keys::Combo) -> bool,
+    /// Whether others than Windows + V can be chosen, what listens for them, and whether it does just now.
+    chooses: bool,
+    #[cfg(target_os = "linux")]
+    listen: fn(egui::Context) -> Heard,
+    #[cfg(target_os = "linux")]
+    listening: Option<Heard>,
     hide: fn(Window, bool) -> bool,
     running: fn() -> Vec<Source>,
     icon: fn(&str) -> Option<image::RgbaImage>,
@@ -335,7 +345,22 @@ impl App {
             refused: false,
             start: platform::set_starts_with_windows,
             starts: platform::starts_with_windows,
-            keys: |on| keys::set(on, platform::open_by_keys),
+            #[cfg(windows)]
+            keys: |on, _| keys::set(on, platform::open_by_keys),
+            #[cfg(target_os = "linux")]
+            keys: keys::set,
+            chooses: popup::here(false, true),
+            #[cfg(target_os = "linux")]
+            listen: |ctx| {
+                let (tell, heard) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tell.send(keys::next());
+                    ctx.request_repaint();
+                });
+                heard
+            },
+            #[cfg(target_os = "linux")]
+            listening: None,
             hide: Window::hide_from_capture,
             running: win::running,
             icon: win::icon,
@@ -367,7 +392,7 @@ impl App {
     fn pretend(&mut self) {
         self.start = |_| Err(String::new());
         self.starts = || false;
-        self.keys = |_| true;
+        self.keys = |_, _| true;
         self.hide = |_, _| true;
         self.running = || ["Browser", "Studio", "Files", "Paint", "Terminal", "Music", "Photos", "Calendar"].map(demo::source).to_vec();
         self.icon = |_| None;
@@ -505,7 +530,7 @@ impl App {
 
     /// Takes Windows + V, or gives it back.
     fn set_keys(&mut self, on: bool) {
-        self.keys_refused = !(self.keys)(on) && on;
+        self.keys_refused = !(self.keys)(on, keys::wanted(self.prefs.shortcut)) && on;
         if self.prefs.keys != on {
             self.prefs.keys = on;
             self.sound(Sound::Switch);
@@ -560,7 +585,7 @@ impl App {
         self.lent = starts;
         if starts {
             self.engine.let_go();
-            (self.keys)(false);
+            (self.keys)(false, keys::wanted(self.prefs.shortcut));
         } else {
             self.engine.take_back(&self.prefs);
             self.made = None;
@@ -839,6 +864,8 @@ impl App {
 
     fn put_away(&mut self) {
         pull::let_go();
+        #[cfg(target_os = "linux")]
+        self.stop_listening();
         self.had_focus = false;
         self.shift = history::Shift::default();
         self.picked = None;

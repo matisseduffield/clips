@@ -193,6 +193,32 @@ has that place.
 
 - `popup/src/linux` is the part all the apps share (the icon, the window, keys, the clipboard, the keyring), and `src/linux.rs` is this app's own. Windows' code is as it was: everything else sits behind `cfg`. Words that differ go through `here(windows, linux)`, and the tests see those of Windows.
 - The window goes through X11, also on Wayland: only there may a program put its popup beside the bar. Started once more, the app opens its popup, so any desktop can put it on a key.
+- The keys that open the popup are chosen in the settings (`popup/src/linux/combo.rs`). On X11 the app asks for them itself. Gnome with Wayland
+  gives a program no keys outside its own windows, so there they go into Gnome's own list of custom shortcuts through `gsettings`, under a
+  place of Clips' own; the other entries stay as they are, and keys that something else has are refused. Pressed, Gnome starts Clips once
+  more, which opens the popup. The entry stays after Clips is removed unless the switch was turned off first. Other desktops with Wayland
+  leave it to the person.
+- Nothing in `popup/src/linux` may ask egui anything: it's often called from inside `ctx.input(...)`, and asking there waits forever. What it
+  needs to know, such as how big things are drawn, `run.rs` tells it in each frame.
 - Keys are locked with the desktop's keyring (Secret Service). Without one nothing secret is written.
 - `linux/pack.py` makes the `.deb` and the `.tar.gz`, `linux/try.sh` installs one and starts it, and `linux/THIRD-PARTY.txt` lists what's built into the program there.
 - A release has a tag of its own, `linux-v` and the version, and is never marked as the latest: that's where the apps on Windows look for theirs. GitHub makes a draft with the text in `linux/news.md`. The link in the README goes to that release, so it changes along.
+
+### New versions on Linux
+
+The card, the switches and the code are the same as on Windows, and so is the key. What's different is in `renew/src/linux`:
+
+- The signed text is in this repository: `linux/new/deb.txt` for the package and `linux/new/tar.txt` for the archive. It's only put there
+  once the release is public. Without it nobody is told anything.
+- Each text names what it's for, "Clips for Linux" or "Clips for Linux, deb", so none of them goes for the other, for another app or for Windows.
+- Unpacked somewhere you may write, Clips swaps its own program, as on Windows. The old one stays beside it as `clips (previous)`.
+- The `.deb` is the system's. It brings a small program, `renew-clips`, which the system runs as its administrator through `pkexec`. That
+  one trusts nothing it's handed: it checks the signature and the sum once more, takes only this app's package and nothing older than
+  what's there, and lets `apt-get` install it. As it can do nothing else, whoever sits at the computer isn't asked for a password
+  (`allow_active` in the rule that `linux/pack.py` writes). Anyone else is.
+- A copy that came some other way, such as a package somebody else made, has neither card nor switches.
+- By itself it only happens while nothing of Clips can be seen, nothing fills the screen, and what was copied here last isn't needed anymore.
+
+A release for Linux: the draft's two files are compared with the build's log and signed, each for its own name:
+`sign "Clips for Linux" 0.10.2 Clips-0.10.2-linux.tar.gz` and `sign "Clips for Linux, deb" 0.10.2 Clips-0.10.2.deb`. Publish the release, never as the
+latest, and only then commit the two texts to `linux/new`.

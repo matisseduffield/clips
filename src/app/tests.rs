@@ -106,7 +106,7 @@ impl Screen {
         let mut app = App::with(window, engine, prefs, events);
         app.start = |_| Ok(());
         app.starts = || false;
-        app.keys = |on| {
+        app.keys = |on, _| {
             KEYS.set(on);
             true
         };
@@ -827,7 +827,7 @@ fn the_keys_can_be_given_back_and_refused() {
     s.press("Open with Windows + V");
     assert!(KEYS.get() && saved(&s).keys && s.has("Open at"));
     s.press("Open with Windows + V");
-    s.app.keys = |_| false;
+    s.app.keys = |_, _| false;
     s.press("Open with Windows + V");
     assert!(s.has("Windows won’t share it") && !s.has("Open at") && s.app.keys_refused);
 }
@@ -1634,10 +1634,27 @@ pub fn all_settings(mut each: impl FnMut(&mut Screen, &str), scale: f32) {
     s.press("Reset settings");
     each(&mut s, "Asked, reset");
     s.press("Cancel");
-    s.app.keys = |_| false;
+    s.app.keys = |_, _| false;
     s.press("Open with Windows + V");
     s.press("Open with Windows + V");
     each(&mut s, "Keys refused");
+    #[cfg(target_os = "linux")]
+    {
+        s.app.chooses = true;
+        s.app.listen = |_| {
+            let (tell, heard) = mpsc::channel();
+            std::mem::forget(tell);
+            heard
+        };
+        s.app.set_keys(true);
+        s.wait(0.5);
+        each(&mut s, "Keys refused, others to choose");
+        s.press("Keys");
+        s.point(pos2(500.0, 20.0));
+        s.wait(0.5);
+        each(&mut s, "Keys, listening");
+        s.press("Keys");
+    }
     s.settings(Section::Privacy);
     s.app.note = Some("Windows wouldn’t do that".into());
     s.wait(0.2);
@@ -1665,6 +1682,52 @@ fn the_settings_stay_inside_and_never_cross() {
         },
         1.0,
     );
+}
+
+/// On Linux Windows + V may belong to the desktop, so other keys can be chosen.
+#[cfg(target_os = "linux")]
+#[test]
+fn other_keys_can_be_chosen() {
+    thread_local!(static TAKEN: Cell<Option<(u32, u32)>> = const { Cell::new(None) }; static NEXT: Cell<Option<(u32, u32)>> = const { Cell::new(None) });
+    let mut s = Screen::full(1.0);
+    s.app.chooses = true;
+    s.app.keys = |on, keys| {
+        TAKEN.set(on.then_some(keys));
+        // As if the desktop had this one.
+        keys != (8, 0x56)
+    };
+    s.app.listen = |_| {
+        let (tell, heard) = mpsc::channel();
+        tell.send(NEXT.get()).unwrap();
+        heard
+    };
+    s.settings(Section::General);
+    s.press("Open with a shortcut");
+    assert!(TAKEN.get().is_none() && !s.has("Keys"));
+    s.press("Open with a shortcut");
+    assert!(TAKEN.get() == Some((8, 0x56)) && s.has("Something else uses it") && s.has("Open at"), "{:?}", s.words());
+    NEXT.set(Some((12, 0x56)));
+    s.press("Keys");
+    assert!(TAKEN.get() == Some((12, 0x56)) && saved(&s).shortcut == Some((12, 0x56)) && !s.has("Something else uses it"), "{:?}", s.words());
+    // Ctrl + C is everyone's, and Escape changes nothing.
+    for other in [Some((2, 0x43)), None] {
+        NEXT.set(other);
+        s.press("Keys");
+        assert_eq!((TAKEN.get(), saved(&s).shortcut, s.has("Use Super, or two of Ctrl, Alt and Shift")), (Some((12, 0x56)), Some((12, 0x56)), other.is_some()));
+    }
+    // Nobody presses anything: they're let go meanwhile, and taken again when it's called off or the settings close.
+    s.app.listen = |_| {
+        let (tell, heard) = mpsc::channel();
+        std::mem::forget(tell);
+        heard
+    };
+    for leave in [(|s: &mut Screen| s.press("Keys")) as fn(&mut Screen), |s| s.press("Privacy"), |s| s.key(Key::Escape)] {
+        s.settings(Section::General);
+        s.press("Keys");
+        assert!(TAKEN.get().is_none() && s.has("Press the keys"));
+        leave(&mut s);
+        assert!(TAKEN.get() == Some((12, 0x56)) && s.app.listening.is_none());
+    }
 }
 
 /// Full HD at 200%, with a taskbar.

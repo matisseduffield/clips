@@ -32,6 +32,7 @@ pub enum Icon {
     Space,
     Up,
     Get,
+    Keys,
 }
 
 pub struct Line {
@@ -75,6 +76,7 @@ impl Icon {
             Self::Pin => const { &[line(&[(5.2, 2.6), (10.8, 2.6)], false, false), line(&[(6.1, 2.8), (6.1, 6.6), (4.2, 9.4), (11.8, 9.4), (9.9, 6.6), (9.9, 2.8)], false, false), line(&[(8.0, 9.8), (8.0, 13.6)], false, false)] },
             Self::Bin => const { &[line(&[(2.8, 4.6), (13.2, 4.6)], false, false), line(&[(6.4, 2.6), (9.6, 2.6)], false, false), line(&[(4.2, 4.8), (4.8, 13.2), (11.2, 13.2), (11.8, 4.8)], false, false)] },
             Self::Space => const { &[line(&[(2.6, 3.4), (2.6, 12.6)], false, false), line(&[(13.4, 3.4), (13.4, 12.6)], false, false), line(&[(4.8, 8.0), (11.2, 8.0)], false, false), line(&[(6.4, 6.2), (4.7, 8.0), (6.4, 9.8)], false, false), line(&[(9.6, 6.2), (11.3, 8.0), (9.6, 9.8)], false, false)] },
+            Self::Keys => const { &[line(&[(2.0, 4.0), (14.0, 4.0), (14.0, 12.0), (2.0, 12.0)], true, false), line(&[(4.6, 6.7), (4.7, 6.7)], false, false), line(&[(8.0, 6.7), (8.1, 6.7)], false, false), line(&[(11.3, 6.7), (11.4, 6.7)], false, false), line(&[(5.5, 9.5), (10.5, 9.5)], false, false)] },
             Self::Get => const { &[line(&[(8.0, 2.8), (8.0, 9.8)], false, false), line(&[(4.9, 6.9), (8.0, 10.0), (11.1, 6.9)], false, false), line(&[(3.2, 13.2), (12.8, 13.2)], false, false)] },
             Self::Up => const { &[line(&[(8.0, 13.0), (8.0, 6.2)], false, false), line(&[(4.8, 9.2), (8.0, 6.0), (11.2, 9.2)], false, false), line(&[(3.0, 3.0), (13.0, 3.0)], false, false)] },
         }

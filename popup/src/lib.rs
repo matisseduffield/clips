@@ -62,6 +62,9 @@ pub mod guard;
 #[cfg(target_os = "linux")]
 #[path = "linux/hear.rs"]
 pub mod hear;
+#[cfg(target_os = "linux")]
+#[path = "linux/combo.rs"]
+pub mod combo;
 
 /// What something is called here: first how Windows calls it, then how Linux does. Tests always see the first.
 #[cfg(windows)]

@@ -35,6 +35,7 @@ struct Rounded {
 
 impl eframe::App for Rounded {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        desk::drawn_at(ctx.pixels_per_point());
         self.app.logic(ctx, frame);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
