@@ -193,6 +193,13 @@ fn expect(on: bool) -> bool {
 /// The thread that has the keys, and what ends it.
 static RUNNING: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 
+/// What's held and the key, as Windows numbers them. Which ones can only be chosen on Linux: here they're always Windows + V.
+pub type Combo = (u32, u32);
+
+pub fn wanted(_: Option<Combo>) -> Combo {
+    (8, u32::from(VK_V))
+}
+
 /// If an answer ever took too long, as it may while the PC wakes up, Windows has stopped asking without a word. This makes it ask again.
 pub fn again() {
     if let Some((id, _)) = &*RUNNING.lock().unwrap() {

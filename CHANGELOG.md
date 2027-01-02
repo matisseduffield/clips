@@ -1,9 +1,11 @@
 # What's new in Clips
 
-## 0.10.1 · 2 January 2027
-On Linux, new versions can come by themselves
-- Clips asks once how you'd like them: automatically, just tell you, or never. Nothing goes online before you answer
-- Each one is checked before it's put in place, and the old one comes back if the new one doesn't start
+## 0.10.2 · 3 January 2027
+On Linux, choose the keys that open Clips
+- The keys that open the popup can be chosen in the settings, and they work on Ubuntu and other Gnome desktops with Wayland too
+- Where the desktop uses Super + V itself, as Ubuntu does, Clips starts with Super + Shift + V
+- Pulling the popup bigger doesn't freeze the app anymore
+- New versions can come by themselves. Clips asks once how you'd like them, and nothing goes online before you answer
 - Nothing changes on Windows
 
 ## 0.10.0 · 2 January 2027

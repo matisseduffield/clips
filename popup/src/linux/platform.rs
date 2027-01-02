@@ -25,12 +25,14 @@ pub enum Origin { Below, Above, At(i32, i32) }
 pub struct Line { pub x: i32, pub top: i32, pub bottom: i32 }
 
 /// Where the popup opens when it's opened by keys. No two programs here say in the same way where someone's typing, so that one is the
-/// mouse's too.
+/// mouse's too, or with Wayland the icon's.
 #[derive(Clone, Copy)]
 pub enum Place { Icon, Mouse, Text(fn(isize) -> Option<Line>) }
 
 pub fn open_by_keys_at(place: Place) {
-    AT_MOUSE.store(!matches!(place, Place::Icon), Relaxed);
+    // With Wayland the mouse is only heard of while it's over an old kind of program: it may have been somewhere else for hours.
+    let lost = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    AT_MOUSE.store(match place { Place::Icon => false, Place::Mouse => true, Place::Text(_) => !lost }, Relaxed);
 }
 
 /// On Linux the keys open it by themselves.

@@ -150,8 +150,14 @@ fn command(command: ViewportCommand) {
     }
 }
 
+/// How many of the screen's dots a point has, as it was with the last picture. It's kept here because this is also asked for while the
+/// app looks at its input: asking egui then waits for the app, which waits for this, and it never goes on.
+static SCALE: AtomicU32 = AtomicU32::new(1f32.to_bits());
+pub(crate) fn drawn_at(scale: f32) {
+    SCALE.store(scale.to_bits(), Relaxed);
+}
 fn scale() -> f32 {
-    CTX.get().map_or(1.0, |ctx| ctx.pixels_per_point())
+    f32::from_bits(SCALE.load(Relaxed))
 }
 
 // ------------------------------------------------------------ the screen
@@ -337,6 +343,7 @@ impl Window {
         };
         ID.store(id, Relaxed);
         let _ = CTX.set(cc.egui_ctx.clone());
+        drawn_at(cc.egui_ctx.pixels_per_point());
         VISIBLE.store(true, Relaxed);
         Self.tell_bar();
         Self
@@ -1603,6 +1610,17 @@ mod tests {
 
     fn session_is_left_alone() -> bool {
         say(None, "a", "b", 0).is_none() && with_board(|board| board.get_text()).is_err()
+    }
+
+    /// Where the popup stands is asked when it's pressed beside its edge, which the app finds out while it looks at its input.
+    #[test]
+    fn how_big_things_are_can_be_asked_while_the_app_looks_at_its_input() {
+        let ctx = CTX.get_or_init(egui::Context::default).clone();
+        drawn_at(1.5);
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || tell.send(ctx.input(|_| scale())));
+        assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok(1.5), "it waits for itself");
+        drawn_at(1.0);
     }
 
     #[test]

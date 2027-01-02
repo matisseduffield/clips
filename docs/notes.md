@@ -193,6 +193,13 @@ has that place.
 
 - `popup/src/linux` is the part all the apps share (the icon, the window, keys, the clipboard, the keyring), and `src/linux.rs` is this app's own. Windows' code is as it was: everything else sits behind `cfg`. Words that differ go through `here(windows, linux)`, and the tests see those of Windows.
 - The window goes through X11, also on Wayland: only there may a program put its popup beside the bar. Started once more, the app opens its popup, so any desktop can put it on a key.
+- The keys that open the popup are chosen in the settings (`popup/src/linux/combo.rs`). On X11 the app asks for them itself. Gnome with Wayland
+  gives a program no keys outside its own windows, so there they go into Gnome's own list of custom shortcuts through `gsettings`, under a
+  place of Clips' own; the other entries stay as they are, and keys that something else has are refused. Pressed, Gnome starts Clips once
+  more, which opens the popup. The entry stays after Clips is removed unless the switch was turned off first. Other desktops with Wayland
+  leave it to the person.
+- Nothing in `popup/src/linux` may ask egui anything: it's often called from inside `ctx.input(...)`, and asking there waits forever. What it
+  needs to know, such as how big things are drawn, `run.rs` tells it in each frame.
 - Keys are locked with the desktop's keyring (Secret Service). Without one nothing secret is written.
 - `linux/pack.py` makes the `.deb` and the `.tar.gz`, `linux/try.sh` installs one and starts it, and `linux/THIRD-PARTY.txt` lists what's built into the program there.
 - A release has a tag of its own, `linux-v` and the version, and is never marked as the latest: that's where the apps on Windows look for theirs. GitHub makes a draft with the text in `linux/news.md`. The link in the README goes to that release, so it changes along.
@@ -213,5 +220,5 @@ The card, the switches and the code are the same as on Windows, and so is the ke
 - By itself it only happens while nothing of Clips can be seen, nothing fills the screen, and what was copied here last isn't needed anymore.
 
 A release for Linux: the draft's two files are compared with the build's log and signed, each for its own name:
-`sign "Clips for Linux" 0.10.1 Clips-0.10.1-linux.tar.gz` and `sign "Clips for Linux, deb" 0.10.1 Clips-0.10.1.deb`. Publish the release, never as the
+`sign "Clips for Linux" 0.10.2 Clips-0.10.2-linux.tar.gz` and `sign "Clips for Linux, deb" 0.10.2 Clips-0.10.2.deb`. Publish the release, never as the
 latest, and only then commit the two texts to `linux/new`.

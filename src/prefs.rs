@@ -58,6 +58,9 @@ pub struct Prefs {
     pub hidden: bool,
     /// Windows and V.
     pub keys: bool,
+    /// Other ones than those, on Linux.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<(u32, u32)>,
     /// What's picked goes straight into the program that was in front.
     pub paste: bool,
     /// Those keys open it where someone is typing, if they are.
@@ -100,6 +103,7 @@ impl Default for Prefs {
             clear_restart: false,
             hidden: false,
             keys: true,
+            shortcut: None,
             paste: true,
             at_text: true,
             at_mouse: false,
@@ -178,6 +182,7 @@ impl Prefs {
             clear_restart: switch("clear_restart", false),
             hidden: switch("hidden", false),
             keys: switch("keys", true),
+            shortcut: read(&all, "shortcut").flatten(),
             paste: switch("paste", true),
             at_text: switch("at_text", true),
             at_mouse: switch("at_mouse", false),
